@@ -1,25 +1,103 @@
-"""KIRA local rules dashboard. Python standard library only; loopback only."""
+"""Loopback-only local API and production static-file server for KIRA."""
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address, ip_network
 from pathlib import Path
-from urllib.parse import urlparse, unquote
+from urllib.parse import unquote, urlparse
 import json
 import re
 import sqlite3
 
 ROOT = Path(__file__).resolve().parent
 DB = ROOT / "kira.sqlite3"
-HOST = "127.0.0.1"
-PORT = 8765
+HOST, PORT = "127.0.0.1", 8765
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$")
+TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 def connect():
     db = sqlite3.connect(DB)
     db.row_factory = sqlite3.Row
-    db.execute("CREATE TABLE IF NOT EXISTS rules (id INTEGER PRIMARY KEY, domain TEXT NOT NULL UNIQUE, action TEXT NOT NULL CHECK(action IN ('block','allow')), note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+    cols = {r[1] for r in db.execute("PRAGMA table_info(rules)")}
+    if cols and "rule_type" not in cols:
+        # Preserve rules created by the v0.1 dashboard during the schema upgrade.
+        db.execute("ALTER TABLE rules RENAME TO rules_legacy")
+        cols = set()
+    if not cols:
+        db.execute("""CREATE TABLE IF NOT EXISTS rules (
+            id INTEGER PRIMARY KEY,
+            rule_type TEXT NOT NULL CHECK(rule_type IN ('domain','ip')),
+            target TEXT NOT NULL,
+            action TEXT NOT NULL CHECK(action IN ('block','allow')),
+            note TEXT NOT NULL DEFAULT '',
+            schedule_enabled INTEGER NOT NULL DEFAULT 0 CHECK(schedule_enabled IN (0,1)),
+            schedule_days TEXT NOT NULL DEFAULT '',
+            start_time TEXT NOT NULL DEFAULT '',
+            end_time TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(rule_type,target)
+        )""")
+        legacy = {r[1] for r in db.execute("PRAGMA table_info(rules_legacy)")} if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rules_legacy'").fetchone() else set()
+        if legacy:
+            for row in db.execute("SELECT domain,action,note FROM rules_legacy"):
+                db.execute("INSERT OR IGNORE INTO rules(rule_type,target,action,note) VALUES('domain',?,?,?)", (row[0], row[1], row[2]))
+            db.execute("DROP TABLE rules_legacy")
     return db
 
+@contextmanager
+def database():
+    db = connect()
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+def normalize_rule(item):
+    if not isinstance(item, dict):
+        raise ValueError("Each rule must be a JSON object")
+    kind = item.get("rule_type", "domain")
+    target = str(item.get("target", item.get("domain", ""))).strip().lower().rstrip(".")
+    action = item.get("action")
+    note = str(item.get("note", "")).strip()[:240]
+    if kind not in ("domain", "ip"):
+        raise ValueError("Rule type must be domain or IP")
+    if action not in ("block", "allow"):
+        raise ValueError("Action must be block or allow")
+    if kind == "domain":
+        if not DOMAIN_RE.fullmatch(target):
+            raise ValueError("Enter a valid domain, such as example.com")
+    else:
+        if "/" in target:
+            target = str(ip_network(target, strict=False))
+        else:
+            target = str(ip_address(target))
+
+    enabled = item.get("schedule_enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("Schedule enabled must be true or false")
+    days = item.get("schedule_days", []) if enabled else []
+    if not isinstance(days, list) or any(day not in DAYS for day in days) or len(set(days)) != len(days):
+        raise ValueError("Choose valid, non-duplicate schedule days")
+    if enabled and not days:
+        raise ValueError("Choose at least one schedule day")
+    start = str(item.get("start_time", "")) if enabled else ""
+    end = str(item.get("end_time", "")) if enabled else ""
+    if enabled and (not TIME_RE.fullmatch(start) or not TIME_RE.fullmatch(end) or start == end):
+        raise ValueError("Choose two different valid times (24-hour format)")
+    return (kind, target, action, note, int(enabled), ",".join(d for d in DAYS if d in days), start, end)
+
+def public_rule(row):
+    data = dict(row)
+    data["schedule_enabled"] = bool(data["schedule_enabled"])
+    data["schedule_days"] = data["schedule_days"].split(",") if data["schedule_days"] else []
+    return data
+
 class Handler(BaseHTTPRequestHandler):
-    server_version = "KIRA-Local/0.1"
+    server_version = "KIRA-Local/0.2"
 
     def send_json(self, value, status=200):
         data = json.dumps(value, ensure_ascii=False).encode()
@@ -42,15 +120,25 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/api/rules":
-            with connect() as db:
-                rows = [dict(r) for r in db.execute("SELECT * FROM rules ORDER BY domain")]
+            with database() as db:
+                rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
             return self.send_json({"rules": rows, "enforcement": "not_configured"})
         if path == "/api/health":
             return self.send_json({"status": "ok", "enforcement": "not_configured"})
+        if path == "/backup":
+            with database() as db:
+                rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
+            data = json.dumps({"format": "kira-rules-v2", "rules": rows}, indent=2).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Disposition", "attachment; filename=kira-rules-backup.json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
         if path == "/" or path == "/index.html":
             file = ROOT / "dist" / "index.html"
             if not file.exists():
-                return self.send_json({"error":"Frontend is not built. Run npm run build."}, 503)
+                return self.send_json({"error": "Frontend is not built. Run npm run build."}, 503)
             data = file.read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -63,78 +151,59 @@ class Handler(BaseHTTPRequestHandler):
                 file.relative_to((ROOT / "dist").resolve())
                 data = file.read_bytes()
             except (ValueError, OSError):
-                return self.send_json({"error":"Not found"},404)
+                return self.send_json({"error": "Not found"}, 404)
             mime = "text/javascript; charset=utf-8" if file.suffix == ".js" else "text/css; charset=utf-8" if file.suffix == ".css" else "application/octet-stream"
             self.send_response(200)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             return self.wfile.write(data)
-        if path == "/backup":
-            with connect() as db:
-                rows = [dict(r) for r in db.execute("SELECT domain,action,note FROM rules ORDER BY domain")]
-            data = json.dumps({"format":"kira-rules-v1", "rules":rows}, indent=2).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Disposition", "attachment; filename=kira-rules-backup.json")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            return self.wfile.write(data)
-        return self.send_json({"error":"Not found"}, 404)
+        return self.send_json({"error": "Not found"}, 404)
 
     def do_POST(self):
         path = urlparse(self.path).path
         if path == "/api/rules":
             try:
-                item = self.body()
-                domain = str(item.get("domain", "")).strip().lower().rstrip(".")
-                action = item.get("action")
-                note = str(item.get("note", "")).strip()[:240]
-                if not DOMAIN_RE.fullmatch(domain):
-                    raise ValueError("Enter a valid domain, such as example.com")
-                if action not in ("block", "allow"):
-                    raise ValueError("Action must be block or allow")
-                with connect() as db:
-                    cur = db.execute("INSERT INTO rules(domain,action,note) VALUES(?,?,?)", (domain,action,note))
-                    rule_id = cur.lastrowid
-                return self.send_json({"id":rule_id,"domain":domain,"action":action,"note":note}, 201)
+                values = normalize_rule(self.body())
+                with database() as db:
+                    cur = db.execute("""INSERT INTO rules(rule_type,target,action,note,schedule_enabled,schedule_days,start_time,end_time)
+                        VALUES(?,?,?,?,?,?,?,?)""", values)
+                    row = db.execute("SELECT * FROM rules WHERE id=?", (cur.lastrowid,)).fetchone()
+                return self.send_json(public_rule(row), 201)
             except sqlite3.IntegrityError:
-                return self.send_json({"error":"That domain already has a rule"}, 409)
-            except ValueError as e:
-                return self.send_json({"error":str(e)}, 400)
+                return self.send_json({"error": "A rule already exists for that target and type"}, 409)
+            except (ValueError, TypeError) as e:
+                return self.send_json({"error": str(e)}, 400)
         if path == "/api/restore":
             try:
                 data = self.body()
-                if data.get("format") != "kira-rules-v1" or not isinstance(data.get("rules"), list) or len(data["rules"]) > 5000:
+                if data.get("format") not in ("kira-rules-v1", "kira-rules-v2") or not isinstance(data.get("rules"), list) or len(data["rules"]) > 5000:
                     raise ValueError("Unsupported backup format or too many rules")
-                clean=[]
-                for item in data["rules"]:
-                    domain=str(item.get("domain","")).strip().lower().rstrip(".")
-                    action=item.get("action")
-                    if not DOMAIN_RE.fullmatch(domain) or action not in ("block","allow"):
-                        raise ValueError("Backup contains an invalid domain or action")
-                    clean.append((domain,action,str(item.get("note", ""))[:240]))
-                with connect() as db:
+                clean = [normalize_rule(item) for item in data["rules"]]
+                with database() as db:
                     db.execute("DELETE FROM rules")
-                    db.executemany("INSERT INTO rules(domain,action,note) VALUES(?,?,?)", clean)
-                return self.send_json({"restored":len(clean)})
-            except (ValueError, TypeError, sqlite3.IntegrityError) as e:
-                return self.send_json({"error":str(e)},400)
-        return self.send_json({"error":"Not found"},404)
+                    db.executemany("""INSERT INTO rules(rule_type,target,action,note,schedule_enabled,schedule_days,start_time,end_time)
+                        VALUES(?,?,?,?,?,?,?,?)""", clean)
+                return self.send_json({"restored": len(clean)})
+            except (ValueError, TypeError, AttributeError, sqlite3.IntegrityError) as e:
+                return self.send_json({"error": str(e)}, 400)
+        return self.send_json({"error": "Not found"}, 404)
 
     def do_DELETE(self):
         match = re.fullmatch(r"/api/rules/(\d+)", urlparse(self.path).path)
         if not match:
-            return self.send_json({"error":"Not found"},404)
-        with connect() as db:
-            cur=db.execute("DELETE FROM rules WHERE id=?",(int(match.group(1)),))
-        return self.send_json({"deleted":cur.rowcount == 1}, 200 if cur.rowcount else 404)
+            return self.send_json({"error": "Not found"}, 404)
+        with database() as db:
+            cur = db.execute("DELETE FROM rules WHERE id=?", (int(match.group(1)),))
+            deleted = cur.rowcount == 1
+        return self.send_json({"deleted": deleted}, 200 if deleted else 404)
 
     def log_message(self, fmt, *args):
         print("%s - %s" % (self.address_string(), fmt % args))
 
 if __name__ == "__main__":
-    connect().close()
+    with database():
+        pass
     print(f"KIRA local dashboard: http://{HOST}:{PORT}")
     print("Local rule management only; no firewall or DNS enforcement is configured.")
-    ThreadingHTTPServer((HOST,PORT),Handler).serve_forever()
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
