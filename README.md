@@ -15,6 +15,20 @@ The frontend proxies API requests to `127.0.0.1:8765`. Both processes must be ru
 
 The SQLite database is `kira.sqlite3`. Export and restore JSON backups in the dashboard. Existing v0.1 domain rules are migrated to the current schema when the API starts.
 
+## Tests and CI
+
+Run the backend unit tests with `py -m unittest discover -s tests -v`. GitHub Actions runs these tests and a clean React/TypeScript production build on pushes and pull requests.
+
+## Manual deployment workflow
+
+`.github/workflows/deploy.yml` only deploys when manually dispatched from `main` with its confirmation input checked. It requires a GitHub Actions environment named `production` and these environment secrets:
+
+- `KIRA_SSH_HOST`, `KIRA_SSH_USER`, `KIRA_SSH_PORT`
+- `KIRA_SSH_PRIVATE_KEY`: a deploy-only SSH private key
+- `KIRA_SSH_KNOWN_HOSTS`: a host key line verified independently before saving
+
+The deployment workflow does not create a cloud VM. It expects an existing Debian host with Python 3, OpenSSH, `systemd --user`, and user lingering enabled. On that host, the dashboard binds only to `127.0.0.1:8765`; use an SSH tunnel to access it. The release script keeps prior releases and switches back if restart or its loopback health check fails. Add a required reviewer to the `production` environment before storing deployment secrets.
+
 ## Current limits
 
-Schedules are stored in local time as configuration; they are not currently evaluated or enforced. No router integration, cloud deployment, DNS resolver, nftables rules, or WireGuard tunnel is configured. No traffic is being filtered. Keep this development server local; do not port-forward it or expose it publicly.
+Schedules are stored in local time as configuration; they are not currently evaluated or enforced. No router integration, cloud server, DNS resolver, nftables rules, or WireGuard tunnel is configured. No traffic is being filtered. Keep this development server local; do not port-forward it or expose it publicly.

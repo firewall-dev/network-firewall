@@ -1,0 +1,22 @@
+[Unit]
+Description=KIRA local management dashboard
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/kira/current
+Environment=KIRA_DB_PATH=%h/.local/state/kira/kira.sqlite3
+ExecStart=/usr/bin/python3 %h/kira/current/server.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/state/kira
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=default.target
