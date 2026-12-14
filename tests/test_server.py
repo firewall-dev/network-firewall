@@ -1,0 +1,84 @@
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+
+import server
+
+
+class RuleValidationTests(unittest.TestCase):
+    def test_normalizes_domain_and_default_schedule(self):
+        rule = server.normalize_rule({"target": "Example.COM.", "action": "block"})
+        self.assertEqual(rule, ("domain", "example.com", "block", "", 0, "", "", ""))
+
+    def test_accepts_ipv4_cidr_and_canonicalizes_network(self):
+        rule = server.normalize_rule({"rule_type": "ip", "target": "192.168.1.13/24", "action": "allow"})
+        self.assertEqual(rule[:3], ("ip", "192.168.1.0/24", "allow"))
+
+    def test_accepts_ipv6_address(self):
+        rule = server.normalize_rule({"rule_type": "ip", "target": "2001:0db8::1", "action": "block"})
+        self.assertEqual(rule[:3], ("ip", "2001:db8::1", "block"))
+
+    def test_scheduled_rule_sorts_days_and_keeps_times(self):
+        rule = server.normalize_rule({
+            "target": "example.com", "action": "block", "schedule_enabled": True,
+            "schedule_days": ["fri", "mon", "wed"], "start_time": "21:00", "end_time": "07:00",
+        })
+        self.assertEqual(rule[4:], (1, "mon,wed,fri", "21:00", "07:00"))
+
+    def test_rejects_invalid_domains_and_addresses(self):
+        for payload in (
+            {"target": "not a domain", "action": "block"},
+            {"rule_type": "ip", "target": "300.2.2.2", "action": "block"},
+            {"rule_type": "unknown", "target": "example.com", "action": "block"},
+        ):
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                server.normalize_rule(payload)
+
+    def test_rejects_incomplete_or_invalid_schedules(self):
+        base = {"target": "example.com", "action": "block", "schedule_enabled": True, "start_time": "20:00", "end_time": "21:00"}
+        for changes in (
+            {"schedule_days": []},
+            {"schedule_days": ["mon", "mon"]},
+            {"schedule_days": ["funday"]},
+            {"schedule_days": ["mon"], "start_time": "24:00"},
+            {"schedule_days": ["mon"], "start_time": "20:00", "end_time": "20:00"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                server.normalize_rule({**base, **changes})
+
+    def test_rejects_non_object_rule(self):
+        with self.assertRaises(ValueError):
+            server.normalize_rule("example.com")
+
+
+class DatabaseMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.original_db = server.DB
+        server.DB = Path(self.tempdir.name) / "kira.sqlite3"
+
+    def tearDown(self):
+        server.DB = self.original_db
+        self.tempdir.cleanup()
+
+    def test_creates_current_schema(self):
+        with server.database() as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(rules)")}
+        self.assertIn("rule_type", columns)
+        self.assertIn("schedule_days", columns)
+
+    def test_migrates_v01_domain_rules(self):
+        db = sqlite3.connect(server.DB)
+        db.execute("CREATE TABLE rules (id INTEGER PRIMARY KEY, domain TEXT NOT NULL UNIQUE, action TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+        db.execute("INSERT INTO rules(domain,action,note) VALUES('example.com','block','legacy rule')")
+        db.commit()
+        db.close()
+
+        with server.database() as db:
+            row = db.execute("SELECT rule_type,target,action,note,schedule_enabled FROM rules").fetchone()
+        self.assertEqual(tuple(row), ("domain", "example.com", "block", "legacy rule", 0))
+
+
+if __name__ == "__main__":
+    unittest.main()
