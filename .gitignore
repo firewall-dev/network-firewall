@@ -1,0 +1,9 @@
+node_modules/
+.npm-cache/
+dist/
+kira.sqlite3
+kira.sqlite3-journal
+*.log
+.env
+.env.*
+!.env.example
