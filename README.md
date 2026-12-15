@@ -21,22 +21,36 @@ The Vite server forwards API requests to `127.0.0.1:8765`. For a production fron
 - **Monitoring:** read AdGuard Home query totals, top clients/domains, and the latest 100 DNS log entries. The page refreshes every 30 seconds and never changes AdGuard settings. Query logging and statistics must be enabled in AdGuard Home for those sections to have data.
 - **Backups:** download or restore rules, device records, and profile settings as JSON. Older rules-only and v3 backups are accepted. AdGuard client links are kept locally and are not included in backups.
 
-## Linux gateway (early implementation)
+## Linux gateway
 
-KIRA now includes a Linux IPv4 forwarding and firewall component in `deploy/gateway/`. It uses a dedicated `inet kira` filter table and `ip kira_nat` masquerade table. It does not flush the host's complete nftables ruleset. Forwarding is default-deny; traffic from the configured LAN subnet can initiate connections out through the WAN interface, and return traffic is accepted through conntrack. The gateway currently handles IPv4 only.
+`deploy/gateway/` contains a Linux IPv4 router for a dedicated computer with two network interfaces. It assigns an address to the downstream LAN interface, serves DHCP with dnsmasq, enables IPv4 forwarding, applies a default-deny nftables forward policy, and masquerades the LAN subnet out through the WAN interface. Return connections pass through conntrack. It manages only the `inet kira` and `ip kira_nat` nftables tables and never flushes the host's full ruleset.
 
-The gateway is separate from the dashboard process and must be installed on a Linux computer with two network interfaces. Copy `deploy/gateway/gateway.example.json` to `/etc/kira/gateway.json`, set the actual WAN and LAN interface names and LAN subnet, then preview the rules before applying:
+On Debian or Ubuntu, identify the two network devices with `ip -br link` and check the host's WAN route with `ip -4 route`. Set up the WAN in the host's network manager so it gets an address and default route from the Ooredoo router. Install the gateway prerequisites and place the project at `/opt/kira`:
 
 ```sh
+sudo apt update
+sudo apt install dnsmasq nftables iproute2 procps
 sudo install -d -m 0750 /etc/kira
-sudo cp deploy/gateway/gateway.example.json /etc/kira/gateway.json
-sudo python3 deploy/gateway/kira-gateway.py plan --config /etc/kira/gateway.json
-sudo python3 deploy/gateway/kira-gateway.py apply --config /etc/kira/gateway.json
+sudo cp /opt/kira/deploy/gateway/gateway.example.json /etc/kira/gateway.json
+sudo cp /opt/kira/deploy/gateway/kira-gateway.service /etc/systemd/system/
+sudo cp /opt/kira/deploy/gateway/kira-dhcp.service /etc/systemd/system/
 ```
 
-`apply` requires Linux, root, `nft`, and `sysctl`. It installs KIRA's firewall tables and enables IPv4 forwarding for the running system. Set up the host's WAN and LAN interface addresses, client DHCP, and DNS separately; this component does not configure those services or change router settings. To have the firewall applied at startup, review and install `deploy/gateway/kira-gateway.service` after placing the project at `/opt/kira`, then enable it with systemd. Use a dedicated gateway host and confirm interface names and local access before applying, because the KIRA input chain applies a default-drop policy to that host.
+Edit `/etc/kira/gateway.json` for the actual interface names, LAN subnet/address, DHCP lease range, and DNS addresses. The WAN interface must already have upstream connectivity and the host's IPv4 default route must use it. Keep the LAN interface out of any other DHCP service. Then preview the generated config and start KIRA:
 
-For the Ooredoo router topology, connect its LAN to KIRA's WAN, then connect a separate access point or switch to KIRA's LAN. Clients behind that LAN can use KIRA as their gateway once their IP configuration points to KIRA. Devices still connected directly to the Ooredoo Wi-Fi bypass KIRA; changing that requires control of the router or moving those clients to KIRA's downstream network. No WireGuard client support is assumed.
+```sh
+sudo python3 /opt/kira/deploy/gateway/kira-gateway.py plan --config /etc/kira/gateway.json
+sudo systemctl daemon-reload
+sudo systemctl enable --now kira-gateway.service
+sudo systemctl status kira-gateway.service kira-dhcp.service
+sudo python3 /opt/kira/deploy/gateway/kira-gateway.py status --config /etc/kira/gateway.json
+```
+
+The plan shows the nftables and DHCP settings. Starting the service sets the LAN address, checks dnsmasq's config, applies KIRA's firewall tables, enables forwarding, and starts DHCP. The status command reports the WAN default route, forwarding state, KIRA tables, and systemd service state. Clients receive the KIRA LAN address as their default gateway and the configured DNS servers. To use AdGuard Home on this Linux gateway, it must listen on the LAN address at port 53; set that address in `dns_servers`. Otherwise the example uses public DNS resolvers. Dashboard domain, IP, and schedule rules are not installed into nftables by this gateway component.
+
+Use a dedicated gateway computer and verify interface names and upstream access before enabling it. The KIRA input chain uses a default-drop policy for traffic addressed to the host, while allowing LAN clients to reach host services. `sudo systemctl disable --now kira-gateway.service` stops DHCP, removes KIRA's firewall tables and LAN address, and disables IPv4 forwarding. Run `sudo systemctl restart kira-dhcp.service` after changing the DHCP or DNS settings in the config file.
+
+For the Ooredoo topology, connect a LAN port on the router to KIRA's WAN interface. Connect KIRA's LAN interface to a switch or a separate access point configured as a bridge with its own DHCP server disabled. Clients on that downstream network receive KIRA as their gateway. Devices connected directly to the Ooredoo Wi-Fi bypass KIRA; they would need to move to the downstream access point, which requires access to the router or another Wi-Fi access point. This gateway is IPv4 only and does not assume WireGuard support.
 
 ## AdGuard Home connection
 
@@ -78,4 +92,4 @@ The manual GitHub Actions deployment workflow expects an existing Debian host an
 
 ## Not implemented
 
-KIRA does not configure the Ooredoo ZLT X25 Pro, discover Wi-Fi clients, provide a WireGuard tunnel, or automatically redirect the existing home network through its gateway component. Domain, IP, and schedule entries in the dashboard do not create kernel firewall rules. AdGuard integrations only affect DNS requests that already reach the configured AdGuard Home server. The Linux gateway component is an early manual setup and does not yet connect dashboard rules or device profiles to nftables.
+KIRA does not configure the Ooredoo ZLT X25 Pro, discover Wi-Fi clients, provide a WireGuard tunnel, or automatically redirect the existing home network through its gateway component. Domain, IP, and schedule entries in the dashboard do not create kernel firewall rules. AdGuard integrations only affect DNS requests that already reach the configured AdGuard Home server. The Linux gateway is configured separately from the dashboard; dashboard rules and per-profile settings are not yet translated into kernel firewall rules.
