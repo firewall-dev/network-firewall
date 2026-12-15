@@ -23,6 +23,12 @@ Run the backend unit tests with `py -m unittest discover -s tests -v`. GitHub Ac
 
 Use **AdGuard filter** in the dashboard to download an AdGuard-compatible domain list. It includes unscheduled domain block and exception rules, using AdGuard's `||domain^` and `@@` syntax ([AdGuard filtering syntax](https://adguard.com/kb/general/ad-filtering/create-own-filters/)). Static exports omit IP rules and scheduled rules. This is a download only; importing or hosting the list is a separate step and no traffic is filtered by the export itself.
 
+## Optional AdGuard Home sync
+
+The dashboard can sync always-active domain rules to an existing AdGuard Home instance. Set `KIRA_ADGUARD_URL`, `KIRA_ADGUARD_USERNAME`, and `KIRA_ADGUARD_PASSWORD` in the environment of the Python server. Remote URLs must use HTTPS; plain HTTP is accepted only for localhost. Keep these credentials out of frontend files and source control. The sync button stays disabled until all three values pass validation.
+
+Sync reads `/control/filtering/status`, replaces only the section between KIRA's managed markers in `user_rules`, and submits the merged list to `/control/filtering/set_rules`. Existing rules outside that section are kept. If the markers are malformed or the API response is invalid, sync stops without writing. The operation requires a confirmation click. IP rules and scheduled rules are excluded because this integration does not enforce their semantics. The AdGuard Home API requires Basic Auth and accepts JSON rule lists ([OpenAPI](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/openapi.yaml), [API changelog](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/CHANGELOG.md)).
+
 ## Manual deployment workflow
 
 `.github/workflows/deploy.yml` only deploys when manually dispatched from `main` with its confirmation input checked. It requires a GitHub Actions environment named `production` and these environment secrets:
@@ -35,4 +41,4 @@ The deployment workflow does not create a cloud VM. It expects an existing Debia
 
 ## Current limits
 
-Schedules are stored in local time as configuration; they are not currently evaluated or enforced. No router integration, cloud server, DNS resolver, nftables rules, or WireGuard tunnel is configured. No traffic is being filtered. Keep this development server local; do not port-forward it or expose it publicly.
+Schedules are stored in local time as configuration; they are not currently evaluated or enforced. AdGuard sync is opt-in and requires an existing, reachable AdGuard Home installation; it is not configured by default. Sync updates DNS filtering rules at AdGuard Home, but does not direct any clients to that resolver. No router integration, cloud server, nftables rules, or WireGuard tunnel is configured, and no traffic is routed through KIRA. Keep this development server local; do not port-forward it or expose it publicly.
