@@ -97,6 +97,30 @@ def sync_adguard_rules():
             adguard_request(config, "/control/filtering/set_rules", {"rules": merged})
         return {"synced": len(managed), "preserved": len(merged) - len(managed) - 2}
 
+def sync_adguard_clients():
+    config = adguard_config()
+    if config is None:
+        raise RuntimeError("AdGuard Home is not configured")
+    with ADGUARD_SYNC_LOCK:
+        with database() as db:
+            devices = [dict(row) for row in db.execute("SELECT * FROM devices ORDER BY id")]
+            profiles = [dict(row) for row in db.execute("SELECT * FROM profiles ORDER BY name COLLATE NOCASE")]
+        response = adguard_request(config, "/control/clients")
+        if not isinstance(response, dict) or not isinstance(response.get("clients"), list):
+            raise ValueError("AdGuard Home returned an invalid client response")
+        actions, conflicts = reconcile_adguard_clients(devices, profiles, response["clients"])
+        added = updated = 0
+        for operation, device_id, old_name, payload in actions:
+            if operation == "add":
+                adguard_request(config, "/control/clients/add", payload)
+                added += 1
+            else:
+                adguard_request(config, "/control/clients/update", {"name": old_name, "data": payload})
+                updated += 1
+            with database() as db:
+                db.execute("UPDATE devices SET adguard_client_name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (payload["name"], device_id))
+        return {"added": added, "updated": updated, "conflicts": conflicts}
+
 def adguard_scheduler():
     while True:
         if os.environ.get("KIRA_ADGUARD_AUTO_SYNC", "").strip().lower() in ("1", "true", "yes") and adguard_config():
@@ -109,11 +133,20 @@ def adguard_scheduler():
 def connect():
     db = sqlite3.connect(DB)
     db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE IF NOT EXISTS profiles (
+        name TEXT PRIMARY KEY COLLATE NOCASE,
+        parental_filtering INTEGER NOT NULL DEFAULT 0 CHECK(parental_filtering IN (0,1)),
+        safe_search INTEGER NOT NULL DEFAULT 0 CHECK(safe_search IN (0,1)),
+        safe_browsing INTEGER NOT NULL DEFAULT 0 CHECK(safe_browsing IN (0,1)),
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
     db.execute("""CREATE TABLE IF NOT EXISTS devices (
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL,
         address TEXT NOT NULL DEFAULT '',
         mac TEXT NOT NULL DEFAULT '',
+        adguard_client_name TEXT NOT NULL DEFAULT '',
         device_type TEXT NOT NULL DEFAULT 'other',
         profile TEXT NOT NULL DEFAULT 'Home',
         note TEXT NOT NULL DEFAULT '',
@@ -122,6 +155,11 @@ def connect():
     )""")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS devices_address_unique ON devices(address) WHERE address != ''")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS devices_mac_unique ON devices(mac) WHERE mac != ''")
+    device_columns = {row[1] for row in db.execute("PRAGMA table_info(devices)")}
+    if "adguard_client_name" not in device_columns:
+        db.execute("ALTER TABLE devices ADD COLUMN adguard_client_name TEXT NOT NULL DEFAULT ''")
+    db.execute("INSERT OR IGNORE INTO profiles(name) VALUES('Home')")
+    db.execute("INSERT OR IGNORE INTO profiles(name) SELECT DISTINCT profile FROM devices")
     cols = {r[1] for r in db.execute("PRAGMA table_info(rules)")}
     if cols and "rule_type" not in cols:
         # Preserve rules created by the v0.1 dashboard during the schema upgrade.
@@ -218,6 +256,77 @@ def normalize_device(item):
     note = str(item.get("note", "")).strip()[:240]
     return (name, address, mac, device_type, profile, note)
 
+def normalize_profile(item, name=None):
+    if not isinstance(item, dict):
+        raise ValueError("Profile settings must be a JSON object")
+    name = str(name if name is not None else item.get("name", "")).strip()
+    if not name or len(name) > 60 or not re.fullmatch(r"[\w][\w .'-]*", name, flags=re.UNICODE):
+        raise ValueError("Profile name is required and must be 60 characters or fewer")
+    settings = tuple(item.get(field, False) for field in ("parental_filtering", "safe_search", "safe_browsing"))
+    if any(not isinstance(value, bool) for value in settings):
+        raise ValueError("Profile protections must be true or false")
+    return (name, *(int(value) for value in settings))
+
+def adguard_client_profile(profile):
+    safe_search = bool(profile["safe_search"])
+    return {
+        "parental_enabled": bool(profile["parental_filtering"]),
+        "safebrowsing_enabled": bool(profile["safe_browsing"]),
+        "safe_search": {"enabled": safe_search, **({"bing": True, "duckduckgo": True, "ecosia": True, "google": True, "pixabay": True, "yandex": True, "youtube": True} if safe_search else {})},
+    }
+
+def build_adguard_client(device, profile):
+    ids = [value for value in (device["address"], device["mac"]) if value]
+    if not ids:
+        raise ValueError("A device needs an IP address or MAC address before it can sync")
+    return {
+        "name": f"KIRA managed: {device['name']} [{device.get('id', 'new')}]",
+        "ids": ids,
+        "use_global_settings": False,
+        "filtering_enabled": True,
+        "use_global_blocked_services": True,
+        **adguard_client_profile(profile),
+    }
+
+def reconcile_adguard_clients(devices, profiles, existing):
+    if not isinstance(existing, list) or any(not isinstance(item, dict) for item in existing):
+        raise ValueError("AdGuard Home returned an invalid client list")
+    by_profile = {profile["name"].casefold(): profile for profile in profiles}
+    actions, conflicts = [], []
+    for device in devices:
+        if not device["address"] and not device["mac"]:
+            conflicts.append({"device": device["name"], "reason": "Add an IP or MAC address to sync this device"})
+            continue
+        identifiers = {value.casefold() for value in (device["address"], device["mac"]) if value}
+        matches = []
+        for client in existing:
+            client_ids = client.get("ids") or []
+            if not isinstance(client_ids, list) or any(not isinstance(value, str) for value in client_ids):
+                raise ValueError("AdGuard Home returned a client with invalid identifiers")
+            if identifiers.intersection(value.casefold() for value in client_ids):
+                matches.append(client)
+        if not matches and device.get("adguard_client_name"):
+            matches = [client for client in existing if client.get("name") == device["adguard_client_name"]]
+        if len(matches) > 1:
+            conflicts.append({"device": device["name"], "reason": "Identifiers match multiple AdGuard Home clients"})
+            continue
+        profile = by_profile.get(device["profile"].casefold())
+        if profile is None:
+            conflicts.append({"device": device["name"], "reason": "The assigned profile no longer exists"})
+            continue
+        payload = build_adguard_client(device, profile)
+        if matches:
+            client = matches[0]
+            if not device.get("adguard_client_name") or client.get("name") != device["adguard_client_name"]:
+                conflicts.append({"device": device["name"], "reason": "Identifiers belong to an AdGuard Home client not managed by KIRA"})
+                continue
+            merged = dict(client)
+            merged.update(payload)
+            actions.append(("update", device["id"], client["name"], merged))
+        else:
+            actions.append(("add", device["id"], None, payload))
+    return actions, conflicts
+
 def public_rule(row):
     data = dict(row)
     data["schedule_enabled"] = bool(data["schedule_enabled"])
@@ -268,6 +377,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"devices": rows})
         if path == "/api/adguard/status":
             return self.send_json({"configured": adguard_config() is not None, "automatic_sync": os.environ.get("KIRA_ADGUARD_AUTO_SYNC", "").strip().lower() in ("1", "true", "yes")})
+        if path == "/api/profiles":
+            with database() as db:
+                rows = [dict(row) for row in db.execute("SELECT * FROM profiles ORDER BY name COLLATE NOCASE")]
+            for row in rows:
+                for key in ("parental_filtering", "safe_search", "safe_browsing"):
+                    row[key] = bool(row[key])
+            return self.send_json({"profiles": rows})
         if path == "/api/rules":
             with database() as db:
                 rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
@@ -288,7 +404,11 @@ class Handler(BaseHTTPRequestHandler):
             with database() as db:
                 rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
                 devices = [dict(r) for r in db.execute("SELECT name,address,mac,device_type,profile,note FROM devices ORDER BY profile,name COLLATE NOCASE")]
-            data = json.dumps({"format": "kira-config-v3", "rules": rows, "devices": devices}, indent=2).encode()
+                profiles = [dict(r) for r in db.execute("SELECT name,parental_filtering,safe_search,safe_browsing FROM profiles ORDER BY name COLLATE NOCASE")]
+            for row in profiles:
+                for key in ("parental_filtering", "safe_search", "safe_browsing"):
+                    row[key] = bool(row[key])
+            data = json.dumps({"format": "kira-config-v4", "rules": rows, "devices": devices, "profiles": profiles}, indent=2).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Disposition", "attachment; filename=kira-rules-backup.json")
@@ -322,10 +442,32 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/profiles":
+            try:
+                values = normalize_profile(self.body())
+                with database() as db:
+                    db.execute("INSERT INTO profiles(name,parental_filtering,safe_search,safe_browsing) VALUES(?,?,?,?)", values)
+                return self.send_json({"name": values[0], "parental_filtering": bool(values[1]), "safe_search": bool(values[2]), "safe_browsing": bool(values[3])}, 201)
+            except sqlite3.IntegrityError:
+                return self.send_json({"error": "A profile with that name already exists"}, 409)
+            except (ValueError, TypeError) as error:
+                return self.send_json({"error": str(error)}, 400)
+        if path == "/api/adguard/profile-sync":
+            origin = self.headers.get("Origin")
+            allowed = {"http://127.0.0.1:8765", "http://localhost:8765", "http://127.0.0.1:5173", "http://localhost:5173"}
+            if origin and origin not in allowed:
+                return self.send_json({"error": "Cross-origin sync request rejected"}, 403)
+            try:
+                return self.send_json(sync_adguard_clients())
+            except (HTTPError, URLError, TimeoutError, OSError, ValueError, TypeError, json.JSONDecodeError, RuntimeError) as error:
+                return self.send_json({"error": f"AdGuard Home profile sync failed: {error}"}, 502)
         if path == "/api/devices":
             try:
                 values = normalize_device(self.body())
                 with database() as db:
+                    db.execute("INSERT OR IGNORE INTO profiles(name) VALUES(?)", (values[4],))
+                    profile_name = db.execute("SELECT name FROM profiles WHERE name=? COLLATE NOCASE", (values[4],)).fetchone()[0]
+                    values = (*values[:4], profile_name, values[5])
                     cur = db.execute("INSERT INTO devices(name,address,mac,device_type,profile,note) VALUES(?,?,?,?,?,?)", values)
                     row = dict(db.execute("SELECT * FROM devices WHERE id=?", (cur.lastrowid,)).fetchone())
                 return self.send_json(row, 201)
@@ -360,31 +502,54 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/restore":
             try:
                 data = self.body()
-                if data.get("format") not in ("kira-rules-v1", "kira-rules-v2", "kira-config-v3") or not isinstance(data.get("rules"), list) or len(data["rules"]) > 5000:
+                if data.get("format") not in ("kira-rules-v1", "kira-rules-v2", "kira-config-v3", "kira-config-v4") or not isinstance(data.get("rules"), list) or len(data["rules"]) > 5000:
                     raise ValueError("Unsupported backup format or too many rules")
                 clean = [normalize_rule(item) for item in data["rules"]]
-                raw_devices = data.get("devices", []) if data.get("format") == "kira-config-v3" else []
+                raw_devices = data.get("devices", []) if data.get("format") in ("kira-config-v3", "kira-config-v4") else []
                 if not isinstance(raw_devices, list) or len(raw_devices) > 1000:
                     raise ValueError("Invalid device list or too many devices")
                 clean_devices = [normalize_device(item) for item in raw_devices]
+                raw_profiles = data.get("profiles", []) if data.get("format") == "kira-config-v4" else []
+                if not isinstance(raw_profiles, list) or len(raw_profiles) > 1000:
+                    raise ValueError("Invalid profile list or too many profiles")
+                clean_profiles = [normalize_profile(item) for item in raw_profiles]
                 with database() as db:
                     db.execute("DELETE FROM rules")
                     db.executemany("""INSERT INTO rules(rule_type,target,action,note,schedule_enabled,schedule_days,start_time,end_time)
                         VALUES(?,?,?,?,?,?,?,?)""", clean)
                     db.execute("DELETE FROM devices")
                     db.executemany("INSERT INTO devices(name,address,mac,device_type,profile,note) VALUES(?,?,?,?,?,?)", clean_devices)
-                return self.send_json({"restored": len(clean), "devices_restored": len(clean_devices)})
+                    db.execute("DELETE FROM profiles")
+                    db.executemany("INSERT INTO profiles(name,parental_filtering,safe_search,safe_browsing) VALUES(?,?,?,?)", clean_profiles)
+                    db.execute("INSERT OR IGNORE INTO profiles(name) VALUES('Home')")
+                    db.execute("INSERT OR IGNORE INTO profiles(name) SELECT DISTINCT profile FROM devices")
+                return self.send_json({"restored": len(clean), "devices_restored": len(clean_devices), "profiles_restored": len(clean_profiles)})
             except (ValueError, TypeError, AttributeError, sqlite3.IntegrityError) as e:
                 return self.send_json({"error": str(e)}, 400)
         return self.send_json({"error": "Not found"}, 404)
 
     def do_PUT(self):
+        profile_match = re.fullmatch(r"/api/profiles/(.+)", urlparse(self.path).path)
+        if profile_match:
+            try:
+                name = unquote(profile_match.group(1))
+                values = normalize_profile(self.body(), name)
+                with database() as db:
+                    cur = db.execute("UPDATE profiles SET parental_filtering=?,safe_search=?,safe_browsing=?,updated_at=CURRENT_TIMESTAMP WHERE name=?", (*values[1:], name))
+                if not cur.rowcount:
+                    return self.send_json({"error": "Profile not found"}, 404)
+                return self.send_json({"name": values[0], "parental_filtering": bool(values[1]), "safe_search": bool(values[2]), "safe_browsing": bool(values[3])})
+            except (ValueError, TypeError) as error:
+                return self.send_json({"error": str(error)}, 400)
         match = re.fullmatch(r"/api/devices/(\d+)", urlparse(self.path).path)
         if not match:
             return self.send_json({"error": "Not found"}, 404)
         try:
             values = normalize_device(self.body())
             with database() as db:
+                db.execute("INSERT OR IGNORE INTO profiles(name) VALUES(?)", (values[4],))
+                profile_name = db.execute("SELECT name FROM profiles WHERE name=? COLLATE NOCASE", (values[4],)).fetchone()[0]
+                values = (*values[:4], profile_name, values[5])
                 cur = db.execute("UPDATE devices SET name=?,address=?,mac=?,device_type=?,profile=?,note=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (*values, int(match.group(1))))
                 row = db.execute("SELECT * FROM devices WHERE id=?", (int(match.group(1)),)).fetchone() if cur.rowcount else None
             return self.send_json(dict(row), 200) if row else self.send_json({"error": "Device not found"}, 404)
@@ -394,6 +559,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": str(error)}, 400)
 
     def do_DELETE(self):
+        profile_match = re.fullmatch(r"/api/profiles/(.+)", urlparse(self.path).path)
+        if profile_match:
+            name = unquote(profile_match.group(1))
+            if name.casefold() == "home":
+                return self.send_json({"error": "The Home profile cannot be deleted"}, 400)
+            with database() as db:
+                used = db.execute("SELECT 1 FROM devices WHERE profile=? COLLATE NOCASE LIMIT 1", (name,)).fetchone()
+                if used:
+                    return self.send_json({"error": "Move or remove devices assigned to this profile first"}, 409)
+                cur = db.execute("DELETE FROM profiles WHERE name=?", (name,))
+            return self.send_json({"deleted": cur.rowcount == 1}, 200 if cur.rowcount else 404)
         device_match = re.fullmatch(r"/api/devices/(\d+)", urlparse(self.path).path)
         if device_match:
             with database() as db:
