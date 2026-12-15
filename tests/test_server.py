@@ -51,6 +51,18 @@ class RuleValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             server.normalize_rule("example.com")
 
+    def test_adguard_export_includes_static_domain_rules_only(self):
+        content = server.render_adguard_filter([
+            {"rule_type": "domain", "target": "blocked.example", "action": "block", "schedule_enabled": 0},
+            {"rule_type": "domain", "target": "allowed.example", "action": "allow", "schedule_enabled": 0},
+            {"rule_type": "domain", "target": "scheduled.example", "action": "block", "schedule_enabled": 1},
+            {"rule_type": "ip", "target": "192.0.2.0/24", "action": "block", "schedule_enabled": 0},
+        ])
+        self.assertIn("||blocked.example^", content)
+        self.assertIn("@@||allowed.example^", content)
+        self.assertNotIn("scheduled.example", content)
+        self.assertNotIn("192.0.2.0", content)
+
 
 class DatabaseMigrationTests(unittest.TestCase):
     def setUp(self):

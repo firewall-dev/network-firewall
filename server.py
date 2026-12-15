@@ -97,6 +97,21 @@ def public_rule(row):
     data["schedule_days"] = data["schedule_days"].split(",") if data["schedule_days"] else []
     return data
 
+def render_adguard_filter(rules):
+    """Export only always-active domain rules as AdGuard-compatible filter rules."""
+    lines = [
+        "! Title: KIRA domain rules",
+        "! Static export. Scheduled rules and IP rules are omitted.",
+        "",
+    ]
+    for rule in rules:
+        item = dict(rule)
+        if item["rule_type"] != "domain" or item["schedule_enabled"]:
+            continue
+        prefix = "@@" if item["action"] == "allow" else ""
+        lines.append(f"{prefix}||{item['target']}^")
+    return "\n".join(lines).rstrip() + "\n"
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "KIRA-Local/0.2"
 
@@ -126,6 +141,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"rules": rows, "enforcement": "not_configured"})
         if path == "/api/health":
             return self.send_json({"status": "ok", "enforcement": "not_configured"})
+        if path == "/exports/adguard-filter.txt":
+            with database() as db:
+                rows = list(db.execute("SELECT rule_type,target,action,schedule_enabled FROM rules ORDER BY target"))
+            data = render_adguard_filter(rows).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Disposition", "attachment; filename=kira-adguard-filter.txt")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            return self.wfile.write(data)
         if path == "/backup":
             with database() as db:
                 rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
