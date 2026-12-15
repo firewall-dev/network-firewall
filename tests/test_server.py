@@ -1,6 +1,7 @@
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import server
@@ -62,6 +63,34 @@ class RuleValidationTests(unittest.TestCase):
         self.assertIn("@@||allowed.example^", content)
         self.assertNotIn("scheduled.example", content)
         self.assertNotIn("192.0.2.0", content)
+
+    def test_adguard_merge_preserves_unmanaged_and_replaces_managed_section(self):
+        merged = server.merge_adguard_rules(["||custom.example^", server.AGH_BEGIN, "||old.example^", server.AGH_END], ["||new.example^"])
+        self.assertEqual(merged, ["||custom.example^", server.AGH_BEGIN, "||new.example^", server.AGH_END])
+
+    def test_adguard_merge_rejects_malformed_markers(self):
+        with self.assertRaises(ValueError):
+            server.merge_adguard_rules([server.AGH_BEGIN, "||custom.example^"], [])
+
+    def test_adguard_config_requires_credentials_and_secure_remote_url(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(server.adguard_config())
+        with patch.dict("os.environ", {"KIRA_ADGUARD_URL":"http://agh.example", "KIRA_ADGUARD_USERNAME":"kira", "KIRA_ADGUARD_PASSWORD":"secret"}, clear=True):
+            self.assertIsNone(server.adguard_config())
+        with patch.dict("os.environ", {"KIRA_ADGUARD_URL":"https://agh.example", "KIRA_ADGUARD_USERNAME":"kira", "KIRA_ADGUARD_PASSWORD":"secret"}, clear=True):
+            self.assertEqual(server.adguard_config(), ("https://agh.example", "kira", "secret"))
+
+    def test_adguard_request_uses_json_body_and_basic_auth(self):
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self): return b"{}"
+        with patch.object(server, "urlopen", return_value=Response()) as open_mock:
+            server.adguard_request(("http://localhost:3000", "u", "p"), "/control/filtering/set_rules", {"rules": ["||example.com^"]})
+        request = open_mock.call_args.args[0]
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("Content-type"), "application/json")
+        self.assertTrue(request.get_header("Authorization").startswith("Basic "))
 
 
 class DatabaseMigrationTests(unittest.TestCase):

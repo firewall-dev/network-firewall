@@ -8,6 +8,9 @@ import json
 import os
 import re
 import sqlite3
+import base64
+from urllib.request import Request, urlopen
+from urllib.error import URLError, HTTPError
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("KIRA_DB_PATH", str(ROOT / "kira.sqlite3"))).expanduser()
@@ -15,6 +18,40 @@ HOST, PORT = "127.0.0.1", 8765
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$")
 TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+AGH_BEGIN = "# KIRA managed rules BEGIN"
+AGH_END = "# KIRA managed rules END"
+
+def adguard_config():
+    url = os.environ.get("KIRA_ADGUARD_URL", "").strip().rstrip("/")
+    username = os.environ.get("KIRA_ADGUARD_USERNAME", "")
+    password = os.environ.get("KIRA_ADGUARD_PASSWORD", "")
+    if not url or not username or not password:
+        return None
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+        return None
+    if parsed.scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+        return None
+    return url, username, password
+
+def merge_adguard_rules(existing, managed):
+    if not isinstance(existing, list) or any(not isinstance(line, str) for line in existing):
+        raise ValueError("AdGuard Home returned an invalid rule list")
+    begins = [i for i, line in enumerate(existing) if line == AGH_BEGIN]
+    ends = [i for i, line in enumerate(existing) if line == AGH_END]
+    if len(begins) != len(ends) or len(begins) > 1 or (begins and begins[0] >= ends[0]):
+        raise ValueError("KIRA markers in AdGuard Home rules are malformed; no changes made")
+    if begins:
+        existing = existing[:begins[0]] + existing[ends[0] + 1:]
+    return existing + [AGH_BEGIN, *managed, AGH_END]
+
+def adguard_request(config, path, payload=None):
+    url, username, password = config
+    token = base64.b64encode(f"{username}:{password}".encode()).decode()
+    data = json.dumps(payload).encode() if payload is not None else None
+    request = Request(url + path, data=data, headers={"Authorization": f"Basic {token}", "Accept": "application/json", **({"Content-Type": "application/json"} if data else {})}, method="POST" if data else "GET")
+    with urlopen(request, timeout=8) as response:
+        return json.loads(response.read())
 
 def connect():
     db = sqlite3.connect(DB)
@@ -135,6 +172,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/api/adguard/status":
+            return self.send_json({"configured": adguard_config() is not None, "active_rules_only": True})
         if path == "/api/rules":
             with database() as db:
                 rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
@@ -188,6 +227,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/adguard/sync":
+            origin = self.headers.get("Origin")
+            allowed = {"http://127.0.0.1:8765", "http://localhost:8765", "http://127.0.0.1:5173", "http://localhost:5173"}
+            if origin and origin not in allowed:
+                return self.send_json({"error": "Cross-origin sync request rejected"}, 403)
+            config = adguard_config()
+            if config is None:
+                return self.send_json({"error": "AdGuard Home is not configured. Set KIRA_ADGUARD_URL, KIRA_ADGUARD_USERNAME, and KIRA_ADGUARD_PASSWORD on the server."}, 503)
+            try:
+                with database() as db:
+                    rows = list(db.execute("SELECT rule_type,target,action,schedule_enabled FROM rules ORDER BY target"))
+                rendered = render_adguard_filter(rows).splitlines()
+                managed = [line for line in rendered if line and not line.startswith("!")]
+                status = adguard_request(config, "/control/filtering/status")
+                merged = merge_adguard_rules(status.get("user_rules"), managed)
+                adguard_request(config, "/control/filtering/set_rules", {"rules": merged})
+                return self.send_json({"synced": len(managed), "preserved": len(merged) - len(managed) - 2})
+            except (HTTPError, URLError, TimeoutError, OSError, ValueError, TypeError, json.JSONDecodeError) as e:
+                return self.send_json({"error": f"AdGuard Home sync failed: {e}"}, 502)
         if path == "/api/rules":
             try:
                 values = normalize_rule(self.body())
