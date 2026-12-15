@@ -19,6 +19,10 @@ The SQLite database is `kira.sqlite3`. Export and restore JSON backups in the da
 
 Run the backend unit tests with `py -m unittest discover -s tests -v`. GitHub Actions runs these tests and a clean React/TypeScript production build on pushes and pull requests.
 
+## AdGuard filter export
+
+Use **AdGuard filter** in the dashboard to download an AdGuard-compatible domain list. It includes unscheduled domain block and exception rules, using AdGuard's `||domain^` and `@@` syntax ([AdGuard filtering syntax](https://adguard.com/kb/general/ad-filtering/create-own-filters/)). Static exports omit IP rules and scheduled rules. This is a download only; importing or hosting the list is a separate step and no traffic is filtered by the export itself.
+
 ## Manual deployment workflow
 
 `.github/workflows/deploy.yml` only deploys when manually dispatched from `main` with its confirmation input checked. It requires a GitHub Actions environment named `production` and these environment secrets:

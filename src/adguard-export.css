@@ -1,0 +1,2 @@
+.export-actions{display:flex;gap:7px;flex-wrap:wrap;justify-content:flex-end}.export-note{margin:10px 0 4px;padding:9px 11px;border-left:2px solid #3c8c81;background:#0b1320;color:#8798ad;font-size:9px;line-height:1.5}.panel-head{gap:14px}
+@media(max-width:740px){.panel-head{flex-wrap:wrap}.export-actions{width:100%;justify-content:flex-start}.export-actions .button{flex:1}}
