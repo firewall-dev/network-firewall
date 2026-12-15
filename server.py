@@ -121,6 +121,72 @@ def sync_adguard_clients():
                 db.execute("UPDATE devices SET adguard_client_name=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (payload["name"], device_id))
         return {"added": added, "updated": updated, "conflicts": conflicts}
 
+BLOCKED_REASONS = {"FilteredBlackList", "FilteredSafeBrowsing", "FilteredParental", "FilteredBlockedService"}
+
+def stat_entries(values):
+    result = []
+    for item in values if isinstance(values, list) else []:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("domain_or_ip") or item.get("name") or item.get("ip")
+        count = item.get("count")
+        if count is None:
+            count = next((value for key, value in item.items() if key != "domain_or_ip" and isinstance(value, (int, float))), 0)
+        if name is not None:
+            result.append({"name": str(name), "count": max(0, int(count or 0))})
+    return result
+
+def normalize_activity(stats, querylog, querylog_config, devices, fetched_at=None):
+    if not isinstance(stats, dict) or not isinstance(querylog, dict) or not isinstance(querylog_config, dict):
+        raise ValueError("AdGuard Home returned an invalid monitoring response")
+    device_by_ip = {device["address"]: device for device in devices if device.get("address")}
+    device_by_agh_name = {device["adguard_client_name"]: device for device in devices if device.get("adguard_client_name")}
+    requests = []
+    for item in querylog.get("data", []) if isinstance(querylog.get("data", []), list) else []:
+        if not isinstance(item, dict):
+            continue
+        question = item.get("question") if isinstance(item.get("question"), dict) else {}
+        reason = item.get("reason") or ""
+        client_info = item.get("client_info") if isinstance(item.get("client_info"), dict) else {}
+        device = device_by_ip.get(item.get("client", "")) or device_by_agh_name.get(client_info.get("name", ""))
+        requests.append({
+            "time": item.get("time", ""),
+            "domain": question.get("unicode_name") or question.get("name") or "(unknown)",
+            "client": device["name"] if device else client_info.get("name") or item.get("client") or "Unknown client",
+            "client_ip": item.get("client", ""),
+            "reason": reason,
+            "status": item.get("status", ""),
+            "blocked": reason in BLOCKED_REASONS,
+            "service": item.get("service_name", ""),
+        })
+    keys = ("num_dns_queries", "num_blocked_filtering", "num_replaced_safebrowsing", "num_replaced_safesearch", "num_replaced_parental")
+    summary = {key: max(0, int(stats.get(key, 0) or 0)) for key in keys}
+    summary["avg_processing_time_ms"] = round(float(stats.get("avg_processing_time", 0) or 0) * 1000, 2)
+    summary["blocked_total"] = summary["num_blocked_filtering"] + summary["num_replaced_safebrowsing"] + summary["num_replaced_parental"]
+    return {
+        "fetched_at": fetched_at or datetime.now().astimezone().isoformat(timespec="seconds"),
+        "statistics_enabled": bool(stats.get("num_dns_queries") is not None),
+        "querylog_enabled": bool(querylog_config.get("enabled")),
+        "time_units": stats.get("time_units", "hours"),
+        "summary": summary,
+        "series": {"queries": stats.get("dns_queries", []), "blocked": stats.get("blocked_filtering", [])},
+        "top_clients": [{"name": device_by_ip.get(entry["name"], {}).get("name", entry["name"]), "count": entry["count"]} for entry in stat_entries(stats.get("top_clients"))],
+        "top_domains": stat_entries(stats.get("top_queried_domains")),
+        "top_blocked_domains": stat_entries(stats.get("top_blocked_domains")),
+        "requests": requests[:100],
+    }
+
+def adguard_activity():
+    config = adguard_config()
+    if config is None:
+        raise RuntimeError("AdGuard Home is not configured")
+    stats = adguard_request(config, "/control/stats")
+    querylog = adguard_request(config, "/control/querylog?limit=100")
+    querylog_config = adguard_request(config, "/control/querylog/config")
+    with database() as db:
+        devices = [dict(row) for row in db.execute("SELECT name,address,adguard_client_name FROM devices")]
+    return normalize_activity(stats, querylog, querylog_config, devices)
+
 def adguard_scheduler():
     while True:
         if os.environ.get("KIRA_ADGUARD_AUTO_SYNC", "").strip().lower() in ("1", "true", "yes") and adguard_config():
@@ -371,6 +437,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/api/adguard/activity":
+            try:
+                return self.send_json(adguard_activity())
+            except RuntimeError as error:
+                return self.send_json({"error": str(error)}, 503)
+            except (HTTPError, URLError, TimeoutError, OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+                return self.send_json({"error": f"Could not load AdGuard Home activity: {error}"}, 502)
         if path == "/api/devices":
             with database() as db:
                 rows = [dict(row) for row in db.execute("SELECT * FROM devices ORDER BY profile,name COLLATE NOCASE")]
