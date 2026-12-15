@@ -16,7 +16,7 @@ The Vite server forwards API requests to `127.0.0.1:8765`. For a production fron
 
 - **Network rules:** save domain and IP rules with optional day and time schedules. These are local configuration until synced to a supported service.
 - **Device inventory:** keep device names, types, IP/MAC identifiers, notes, and household profiles in SQLite. KIRA does not scan the Wi-Fi network or read router leases.
-- **DNS policy profiles:** set per-device parental filtering, Safe Search, and safe browsing options, then sync them to AdGuard Home. A device needs a usable IP or MAC identifier.
+- **DNS policy profiles:** set parental filtering, Safe Search, safe browsing, and service blocking for each household profile. The service picker reads AdGuard Home's available service catalog; choosing services overrides its global blocked-service setting for that client. An empty selection inherits the global setting. Changes are saved locally until you manually sync profiles. A device needs a usable IP or MAC identifier.
 - **AdGuard Home rule sync:** sync domain rules while preserving user rules outside KIRA's managed marker section. Scheduled rules are evaluated using the server's local time when automatic sync is enabled. IP rules are not DNS rules and are not sent.
 - **Monitoring:** read AdGuard Home query totals, top clients/domains, and the latest 100 DNS log entries. The page refreshes every 30 seconds and never changes AdGuard settings. Query logging and statistics must be enabled in AdGuard Home for those sections to have data.
 - **Backups:** download or restore rules, device records, and profile settings as JSON. Older rules-only and v3 backups are accepted. AdGuard client links are kept locally and are not included in backups.
@@ -35,11 +35,11 @@ Adding these variables enables the manual sync buttons. Automatic scheduled doma
 
 Profile sync creates AdGuard clients with KIRA-managed names and records their names locally. It updates only clients linked to those local records. If an identifier matches an unlinked AdGuard client, KIRA reports a conflict and leaves that client alone. Removing a device from the local inventory does not delete its AdGuard client.
 
-The integration uses AdGuard Home's documented [filtering](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/openapi.yaml) and [client](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/openapi.yaml) APIs. No live AdGuard Home server is required to run the local tests.
+The integration uses AdGuard Home's documented [filtering and client APIs](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/openapi.yaml), including its blocked-service catalog. No live AdGuard Home server is required to run the local tests.
 
 ## Data and checks
 
-The default SQLite file is `kira.sqlite3` beside `server.py`. Set `KIRA_DB_PATH` to use another location. Backups include a `kira-config-v4` format; older backup formats remain supported.
+The default SQLite file is `kira.sqlite3` beside `server.py`. Set `KIRA_DB_PATH` to use another location. Backups include device records, profile protections, and per-profile service selections in `kira-config-v5`; earlier backup formats remain supported. Existing databases gain the service selection field automatically.
 
 Run backend tests with:
 
