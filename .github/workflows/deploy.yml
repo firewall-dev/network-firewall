@@ -33,7 +33,7 @@ jobs:
           npm ci
           npm run build
       - name: Package release
-        run: tar -czf "$RUNNER_TEMP/kira-release.tar.gz" server.py dist deploy/kira-dashboard.service deploy/release.sh
+        run: tar -czf "$RUNNER_TEMP/kira-release.tar.gz" server.py dist deploy/kira-dashboard.service deploy/release.sh deploy/gateway
       - name: Deploy over SSH
         env:
           SSH_HOST: ${{ secrets.KIRA_SSH_HOST }}
