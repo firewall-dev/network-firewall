@@ -66,6 +66,37 @@ class RuleValidationTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 server.normalize_device({"name":"Device", **changes})
 
+    def test_profile_policy_validation_requires_boolean_flags(self):
+        self.assertEqual(server.normalize_profile({"name":"Kids", "parental_filtering":True}), ("Kids", 1, 0, 0))
+        with self.assertRaises(ValueError):
+            server.normalize_profile({"name":"Kids", "safe_search":"yes"})
+
+    def test_adguard_profile_client_creation_and_safe_owned_update(self):
+        device = {"id":9,"name":"Tablet","address":"192.168.1.9","mac":"aa:bb:cc:dd:ee:ff","profile":"Kids"}
+        profile = {"name":"Kids","parental_filtering":1,"safe_search":1,"safe_browsing":1}
+        actions, conflicts = server.reconcile_adguard_clients([device], [profile], [])
+        self.assertFalse(conflicts)
+        self.assertEqual(actions[0][0], "add")
+        self.assertEqual(actions[0][3]["ids"], ["192.168.1.9", "aa:bb:cc:dd:ee:ff"])
+        self.assertTrue(actions[0][3]["parental_enabled"])
+        self.assertTrue(actions[0][3]["safe_search"]["youtube"])
+
+        owned = {"name":"KIRA managed: Tablet [9]", "ids":["192.168.1.9", "aa:bb:cc:dd:ee:ff"], "upstreams":["1.1.1.1"], "ignore_querylog":True}
+        linked = {**device, "adguard_client_name":owned["name"]}
+        actions, conflicts = server.reconcile_adguard_clients([linked], [profile], [owned])
+        self.assertFalse(conflicts)
+        self.assertEqual(actions[0][0], "update")
+        self.assertEqual(actions[0][3]["upstreams"], ["1.1.1.1"])
+        self.assertTrue(actions[0][3]["ignore_querylog"])
+
+    def test_adguard_profile_sync_refuses_to_take_over_existing_unmanaged_client(self):
+        device = {"id":1,"name":"Laptop","address":"192.168.1.10","mac":"","profile":"Home","adguard_client_name":""}
+        profile = {"name":"Home","parental_filtering":0,"safe_search":0,"safe_browsing":0}
+        existing = [{"name":"Manually configured laptop", "ids":["192.168.1.10"]}]
+        actions, conflicts = server.reconcile_adguard_clients([device], [profile], existing)
+        self.assertEqual(actions, [])
+        self.assertEqual(conflicts[0]["device"], "Laptop")
+
     def test_adguard_export_includes_static_domain_rules_only(self):
         content = server.render_adguard_filter([
             {"rule_type": "domain", "target": "blocked.example", "action": "block", "schedule_enabled": 0},
@@ -198,15 +229,52 @@ class DeviceApiTests(unittest.TestCase):
         self.assertEqual(self.request(f"/api/devices/{device_id}", "DELETE")[1]["deleted"], True)
         self.assertEqual(self.request(f"/api/devices/{device_id}", "DELETE")[0], 404)
 
-    def test_v3_backup_round_trips_devices_and_old_backup_clears_them(self):
+    def test_v4_backup_round_trips_devices_and_profiles_and_old_backup_clears_them(self):
         self.request("/api/devices", "POST", {"name":"Living room TV", "device_type":"tv", "profile":"Home"})
         backup = self.request("/backup")[1]
-        self.assertEqual(backup["format"], "kira-config-v3")
+        self.assertEqual(backup["format"], "kira-config-v4")
         self.assertEqual(backup["devices"][0]["name"], "Living room TV")
         self.assertEqual(self.request("/api/restore", "POST", backup)[1]["devices_restored"], 1)
+        self.assertEqual(self.request("/api/profiles")[1]["profiles"][0]["name"], "Home")
         old_backup = {"format":"kira-rules-v2", "rules":[]}
         self.assertEqual(self.request("/api/restore", "POST", old_backup)[1]["devices_restored"], 0)
         self.assertEqual(self.request("/api/devices")[1]["devices"], [])
+
+    def test_profile_api_manages_settings_and_protects_assigned_profiles(self):
+        status, profile = self.request("/api/profiles", "POST", {"name":"Kids", "parental_filtering":True})
+        self.assertEqual(status, 201)
+        self.assertTrue(profile["parental_filtering"])
+        self.request("/api/devices", "POST", {"name":"Phone", "device_type":"phone", "profile":"Kids"})
+        update = self.request("/api/profiles/Kids", "PUT", {"safe_search":True, "safe_browsing":True})
+        self.assertTrue(update[1]["safe_search"])
+        self.assertEqual(self.request("/api/profiles/Kids", "DELETE")[0], 409)
+        self.assertEqual(self.request("/api/profiles/Home", "DELETE")[0], 400)
+
+    def test_profile_sync_creates_then_updates_only_its_linked_adguard_client(self):
+        self.request("/api/profiles", "POST", {"name":"Kids", "parental_filtering":True, "safe_search":True})
+        _, device = self.request("/api/devices", "POST", {"name":"Kids tablet", "address":"192.168.1.80", "mac":"00:11:22:33:44:80", "device_type":"tablet", "profile":"Kids"})
+        remote_clients = []
+        calls = []
+        def fake_request(config, path, payload=None):
+            calls.append((path, payload))
+            if path == "/control/clients":
+                return {"clients": list(remote_clients)}
+            if path == "/control/clients/add":
+                remote_clients.append(dict(payload))
+            if path == "/control/clients/update":
+                previous = next(client for client in remote_clients if client["name"] == payload["name"])
+                previous.update(payload["data"])
+            return {}
+        with patch.object(server, "adguard_config", return_value=("https://agh.example", "user", "pass")), patch.object(server, "adguard_request", side_effect=fake_request):
+            created = server.sync_adguard_clients()
+            self.assertEqual(created["added"], 1)
+            with server.database() as db:
+                linked_name = db.execute("SELECT adguard_client_name FROM devices WHERE id=?", (device["id"],)).fetchone()[0]
+            self.assertEqual(linked_name, remote_clients[0]["name"])
+            updated = server.sync_adguard_clients()
+        self.assertEqual(updated["updated"], 1)
+        self.assertEqual(sum(path == "/control/clients/add" for path, _ in calls), 1)
+        self.assertEqual(sum(path == "/control/clients/update" for path, _ in calls), 1)
 
 
 if __name__ == "__main__":

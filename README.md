@@ -1,6 +1,6 @@
 # KIRA dashboard (React + TypeScript)
 
-Local MVP: React/TypeScript + Vite frontend, Python standard-library API, and SQLite storage for domain/IP rules with optional day/time schedules. It binds to loopback only. It does not yet enforce DNS, firewall, or VPN rules.
+Local MVP: React/TypeScript + Vite frontend, Python standard-library API, and SQLite storage for domain/IP rules, device inventory, and household DNS policy profiles. It binds to loopback only. Firewall/VPN enforcement and routing are not configured.
 
 ## Windows 10 development run
 
@@ -17,7 +17,9 @@ The SQLite database is `kira.sqlite3`. Export and restore JSON backups in the da
 
 ## Device inventory
 
-The **Devices** section stores manually entered device name, type, optional IP/MAC identifiers, notes, and a free-form household profile. IP and MAC values are validated and unique when provided. Device records are included in `kira-config-v3` JSON backups; older rules-only backups are still accepted and restore with an empty device inventory. This is a local inventory only: it does not scan the LAN, integrate with router leases, or apply profile-specific policies.
+The **Devices** section stores manually entered device name, type, optional IP/MAC identifiers, notes, and a household profile. IP and MAC values are validated and unique when provided. Device records and profile protection settings are included in `kira-config-v4` JSON backups; older rules-only and v3 backups remain accepted. Remote AdGuard client linkage is not included in portable backups, so restoring a backup does not take ownership of AdGuard clients automatically.
+
+Profiles can enable AdGuard Home parental filtering, Safe Search, and safe browsing per device. Configure the same AdGuard server credentials described below, then use **Sync profiles to AdGuard**. A device needs an IP address or MAC identifier. KIRA creates remote clients with a `KIRA managed:` name and stores the exact client name locally. Later sync updates only clients linked to that local record. If an identifier already belongs to an unlinked AdGuard client, KIRA reports a conflict and leaves the existing client unchanged. Sync does not remove remote clients when local inventory entries are deleted. The AdGuard Home clients API supports client-specific filtering settings and client add/update endpoints ([AdGuard Home OpenAPI](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/openapi.yaml)).
 
 ## Tests and CI
 
@@ -31,7 +33,7 @@ Use **AdGuard filter** in the dashboard to download an AdGuard-compatible domain
 
 The dashboard can sync always-active domain rules to an existing AdGuard Home instance. Set `KIRA_ADGUARD_URL`, `KIRA_ADGUARD_USERNAME`, and `KIRA_ADGUARD_PASSWORD` in the environment of the Python server. Remote URLs must use HTTPS; plain HTTP is accepted only for localhost. Keep these credentials out of frontend files and source control. The sync button stays disabled until all three values pass validation.
 
-Sync reads `/control/filtering/status`, replaces only the section between KIRA's managed markers in `user_rules`, and submits the merged list to `/control/filtering/set_rules`. Existing rules outside that section are kept. If the markers are malformed or the API response is invalid, sync stops without writing. The manual sync button requires confirmation and includes scheduled domain rules that are active at sync time. IP rules are excluded. The downloadable static filter remains a snapshot of unscheduled domain rules. The AdGuard Home API requires Basic Auth and accepts JSON rule lists ([OpenAPI](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/openapi.yaml), [API changelog](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/CHANGELOG.md)).
+Domain-rule sync reads `/control/filtering/status`, replaces only the section between KIRA's managed markers in `user_rules`, and submits the merged list to `/control/filtering/set_rules`. Existing rules outside that section are kept. If the markers are malformed or the API response is invalid, sync stops without writing. The manual sync button requires confirmation and includes scheduled domain rules that are active at sync time. IP rules are excluded. The downloadable static filter remains a snapshot of unscheduled domain rules. The AdGuard Home API requires Basic Auth and accepts JSON rule lists ([OpenAPI](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/openapi.yaml), [API changelog](https://github.com/AdguardTeam/AdGuardHome/blob/master/openapi/CHANGELOG.md)).
 
 To also enforce scheduled domain rules, set `KIRA_ADGUARD_AUTO_SYNC=1` in the Python server environment. This is a separate opt-in setting: credentials alone do not enable automatic writes. While enabled and the dashboard server is running, it checks once per minute, evaluates schedules using the server's local timezone, and updates AdGuard only when the KIRA-managed rule list changes. Overnight windows belong to the day selected as their start day (for example, Monday 21:00–07:00 remains active until Tuesday 07:00). Keep the server running for automatic updates to occur; there is no catch-up while it is stopped.
 
@@ -47,4 +49,4 @@ The deployment workflow does not create a cloud VM. It expects an existing Debia
 
 ## Current limits
 
-Schedules are evaluated for AdGuard Home only when `KIRA_ADGUARD_AUTO_SYNC=1` and KIRA is running. AdGuard sync requires an existing, reachable AdGuard Home installation and is not configured by default. Sync updates DNS filtering rules at AdGuard Home, but does not direct any clients to that resolver. Device profiles are inventory labels only. No router integration, cloud server, nftables rules, or WireGuard tunnel is configured, and no traffic is routed through KIRA. Keep this development server local; do not port-forward it or expose it publicly.
+Schedules are evaluated for AdGuard Home only when `KIRA_ADGUARD_AUTO_SYNC=1` and KIRA is running. AdGuard sync requires an existing, reachable AdGuard Home installation and is not configured by default. Profile sync applies per-client AdGuard DNS protection settings, but does not direct clients to that resolver; clients must already send DNS requests to AdGuard Home for these settings to affect them. No router integration, cloud server, nftables rules, or WireGuard tunnel is configured, and no traffic is routed through KIRA. Keep this development server local; do not port-forward it or expose it publicly.
