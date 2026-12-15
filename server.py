@@ -52,6 +52,8 @@ def gateway_dhcp_clients():
         devices = [dict(row) for row in db.execute("SELECT name,address,mac,profile FROM devices")]
     by_mac = {row["mac"].lower().replace("-", ":"): row for row in devices if row["mac"]}
     by_ip = {row["address"]: row for row in devices if row["address"]}
+    runtime = gateway_runtime_status()
+    traffic_by_ip = {device.get("address"): device for device in runtime.get("devices", [])} if runtime.get("active") else {}
     clients = []
     now = time.time()
     try:
@@ -73,6 +75,7 @@ def gateway_dhcp_clients():
                 if expires not in (0, 0x7FFFFFFF) and expires <= now:
                     continue
                 device = by_mac.get(mac) or by_ip.get(address) or {}
+                traffic = traffic_by_ip.get(address)
                 hostname = fields[3] if fields[3] not in ("*", "-") else ""
                 clients.append({
                     "address": address,
@@ -81,6 +84,7 @@ def gateway_dhcp_clients():
                     "expires_at": "Static" if expires in (0, 0x7FFFFFFF) else datetime.fromtimestamp(expires).astimezone().isoformat(timespec="minutes"),
                     "device_name": device.get("name", ""),
                     "profile": device.get("profile", ""),
+                    "traffic": {"upload": traffic.get("upload"), "download": traffic.get("download")} if traffic else None,
                 })
     except OSError:
         return {"available": False, "clients": []}
