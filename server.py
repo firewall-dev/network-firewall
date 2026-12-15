@@ -204,9 +204,13 @@ def connect():
         parental_filtering INTEGER NOT NULL DEFAULT 0 CHECK(parental_filtering IN (0,1)),
         safe_search INTEGER NOT NULL DEFAULT 0 CHECK(safe_search IN (0,1)),
         safe_browsing INTEGER NOT NULL DEFAULT 0 CHECK(safe_browsing IN (0,1)),
+        blocked_services TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )""")
+    profile_columns = {row[1] for row in db.execute("PRAGMA table_info(profiles)")}
+    if "blocked_services" not in profile_columns:
+        db.execute("ALTER TABLE profiles ADD COLUMN blocked_services TEXT NOT NULL DEFAULT '[]'")
     db.execute("""CREATE TABLE IF NOT EXISTS devices (
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL,
@@ -331,15 +335,38 @@ def normalize_profile(item, name=None):
     settings = tuple(item.get(field, False) for field in ("parental_filtering", "safe_search", "safe_browsing"))
     if any(not isinstance(value, bool) for value in settings):
         raise ValueError("Profile protections must be true or false")
-    return (name, *(int(value) for value in settings))
+    services = item.get("blocked_services", [])
+    if not isinstance(services, list) or len(services) > 100 or any(not isinstance(service, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", service) for service in services) or len(set(services)) != len(services):
+        raise ValueError("Choose valid, unique blocked-service IDs (maximum 100)")
+    return (name, *(int(value) for value in settings), json.dumps(sorted(services)))
 
 def adguard_client_profile(profile):
     safe_search = bool(profile["safe_search"])
+    blocked_services = json.loads(profile.get("blocked_services", "[]") or "[]")
     return {
         "parental_enabled": bool(profile["parental_filtering"]),
         "safebrowsing_enabled": bool(profile["safe_browsing"]),
         "safe_search": {"enabled": safe_search, **({"bing": True, "duckduckgo": True, "ecosia": True, "google": True, "pixabay": True, "yandex": True, "youtube": True} if safe_search else {})},
+        "use_global_blocked_services": not bool(blocked_services),
+        "blocked_services": blocked_services,
     }
+
+def normalize_blocked_service_catalog(payload):
+    if not isinstance(payload, dict) or not isinstance(payload.get("blocked_services"), list):
+        raise ValueError("AdGuard Home returned an invalid blocked-service catalog")
+    services, seen = [], set()
+    for service in payload["blocked_services"]:
+        if not isinstance(service, dict) or not isinstance(service.get("id"), str) or not service["id"] or not isinstance(service.get("name"), str):
+            continue
+        if service["id"] in seen:
+            continue
+        seen.add(service["id"])
+        services.append({"id": service["id"], "name": service["name"], "group_id": service.get("group_id") or "other"})
+    groups = payload.get("groups", [])
+    group_names = {group["id"]: group.get("name", group["id"]) for group in groups if isinstance(group, dict) and isinstance(group.get("id"), str)} if isinstance(groups, list) else {}
+    for service in services:
+        service["group_name"] = group_names.get(service["group_id"], service["group_id"].replace("_", " ").title())
+    return services
 
 def build_adguard_client(device, profile):
     ids = [value for value in (device["address"], device["mac"]) if value]
@@ -456,7 +483,17 @@ class Handler(BaseHTTPRequestHandler):
             for row in rows:
                 for key in ("parental_filtering", "safe_search", "safe_browsing"):
                     row[key] = bool(row[key])
+                row["blocked_services"] = json.loads(row["blocked_services"] or "[]")
             return self.send_json({"profiles": rows})
+        if path == "/api/adguard/blocked-services":
+            config = adguard_config()
+            if config is None:
+                return self.send_json({"error": "AdGuard Home is not configured"}, 503)
+            try:
+                catalog = adguard_request(config, "/control/blocked_services/all")
+                return self.send_json({"services": normalize_blocked_service_catalog(catalog)})
+            except (HTTPError, URLError, TimeoutError, OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+                return self.send_json({"error": f"Could not load AdGuard Home services: {error}"}, 502)
         if path == "/api/rules":
             with database() as db:
                 rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
@@ -477,11 +514,12 @@ class Handler(BaseHTTPRequestHandler):
             with database() as db:
                 rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
                 devices = [dict(r) for r in db.execute("SELECT name,address,mac,device_type,profile,note FROM devices ORDER BY profile,name COLLATE NOCASE")]
-                profiles = [dict(r) for r in db.execute("SELECT name,parental_filtering,safe_search,safe_browsing FROM profiles ORDER BY name COLLATE NOCASE")]
+                profiles = [dict(r) for r in db.execute("SELECT name,parental_filtering,safe_search,safe_browsing,blocked_services FROM profiles ORDER BY name COLLATE NOCASE")]
             for row in profiles:
                 for key in ("parental_filtering", "safe_search", "safe_browsing"):
                     row[key] = bool(row[key])
-            data = json.dumps({"format": "kira-config-v4", "rules": rows, "devices": devices, "profiles": profiles}, indent=2).encode()
+                row["blocked_services"] = json.loads(row["blocked_services"] or "[]")
+            data = json.dumps({"format": "kira-config-v5", "rules": rows, "devices": devices, "profiles": profiles}, indent=2).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Disposition", "attachment; filename=kira-rules-backup.json")
@@ -519,8 +557,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 values = normalize_profile(self.body())
                 with database() as db:
-                    db.execute("INSERT INTO profiles(name,parental_filtering,safe_search,safe_browsing) VALUES(?,?,?,?)", values)
-                return self.send_json({"name": values[0], "parental_filtering": bool(values[1]), "safe_search": bool(values[2]), "safe_browsing": bool(values[3])}, 201)
+                    db.execute("INSERT INTO profiles(name,parental_filtering,safe_search,safe_browsing,blocked_services) VALUES(?,?,?,?,?)", values)
+                return self.send_json({"name": values[0], "parental_filtering": bool(values[1]), "safe_search": bool(values[2]), "safe_browsing": bool(values[3]), "blocked_services": json.loads(values[4])}, 201)
             except sqlite3.IntegrityError:
                 return self.send_json({"error": "A profile with that name already exists"}, 409)
             except (ValueError, TypeError) as error:
@@ -575,14 +613,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/restore":
             try:
                 data = self.body()
-                if data.get("format") not in ("kira-rules-v1", "kira-rules-v2", "kira-config-v3", "kira-config-v4") or not isinstance(data.get("rules"), list) or len(data["rules"]) > 5000:
+                if data.get("format") not in ("kira-rules-v1", "kira-rules-v2", "kira-config-v3", "kira-config-v4", "kira-config-v5") or not isinstance(data.get("rules"), list) or len(data["rules"]) > 5000:
                     raise ValueError("Unsupported backup format or too many rules")
                 clean = [normalize_rule(item) for item in data["rules"]]
-                raw_devices = data.get("devices", []) if data.get("format") in ("kira-config-v3", "kira-config-v4") else []
+                raw_devices = data.get("devices", []) if data.get("format") in ("kira-config-v3", "kira-config-v4", "kira-config-v5") else []
                 if not isinstance(raw_devices, list) or len(raw_devices) > 1000:
                     raise ValueError("Invalid device list or too many devices")
                 clean_devices = [normalize_device(item) for item in raw_devices]
-                raw_profiles = data.get("profiles", []) if data.get("format") == "kira-config-v4" else []
+                raw_profiles = data.get("profiles", []) if data.get("format") in ("kira-config-v4", "kira-config-v5") else []
                 if not isinstance(raw_profiles, list) or len(raw_profiles) > 1000:
                     raise ValueError("Invalid profile list or too many profiles")
                 clean_profiles = [normalize_profile(item) for item in raw_profiles]
@@ -593,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute("DELETE FROM devices")
                     db.executemany("INSERT INTO devices(name,address,mac,device_type,profile,note) VALUES(?,?,?,?,?,?)", clean_devices)
                     db.execute("DELETE FROM profiles")
-                    db.executemany("INSERT INTO profiles(name,parental_filtering,safe_search,safe_browsing) VALUES(?,?,?,?)", clean_profiles)
+                    db.executemany("INSERT INTO profiles(name,parental_filtering,safe_search,safe_browsing,blocked_services) VALUES(?,?,?,?,?)", clean_profiles)
                     db.execute("INSERT OR IGNORE INTO profiles(name) VALUES('Home')")
                     db.execute("INSERT OR IGNORE INTO profiles(name) SELECT DISTINCT profile FROM devices")
                 return self.send_json({"restored": len(clean), "devices_restored": len(clean_devices), "profiles_restored": len(clean_profiles)})
@@ -608,10 +646,10 @@ class Handler(BaseHTTPRequestHandler):
                 name = unquote(profile_match.group(1))
                 values = normalize_profile(self.body(), name)
                 with database() as db:
-                    cur = db.execute("UPDATE profiles SET parental_filtering=?,safe_search=?,safe_browsing=?,updated_at=CURRENT_TIMESTAMP WHERE name=?", (*values[1:], name))
+                    cur = db.execute("UPDATE profiles SET parental_filtering=?,safe_search=?,safe_browsing=?,blocked_services=?,updated_at=CURRENT_TIMESTAMP WHERE name=?", (*values[1:], name))
                 if not cur.rowcount:
                     return self.send_json({"error": "Profile not found"}, 404)
-                return self.send_json({"name": values[0], "parental_filtering": bool(values[1]), "safe_search": bool(values[2]), "safe_browsing": bool(values[3])})
+                return self.send_json({"name": values[0], "parental_filtering": bool(values[1]), "safe_search": bool(values[2]), "safe_browsing": bool(values[3]), "blocked_services": json.loads(values[4])})
             except (ValueError, TypeError) as error:
                 return self.send_json({"error": str(error)}, 400)
         match = re.fullmatch(r"/api/devices/(\d+)", urlparse(self.path).path)
