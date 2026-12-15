@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 DEFAULT_CONFIG = Path("/etc/kira/gateway.json")
 DNSMASQ_CONFIG = Path("/etc/kira/dnsmasq.conf")
+STATUS_FILE = Path("/run/kira/gateway-status.json")
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
 
 
@@ -164,6 +165,8 @@ def render_rules(config, existing_tables=(), policies=None):
             lines.append("    elements = { " + ", ".join(str(value) for value in policies[action]) + " }")
         lines.extend(("  }",))
     lines.extend((
+        "  counter lan_to_wan { }",
+        "  counter blocked_traffic { }",
         "  chain input {",
         "    type filter hook input priority filter; policy drop;",
         '    iifname "lo" accept',
@@ -173,10 +176,10 @@ def render_rules(config, existing_tables=(), policies=None):
         "  }",
         "  chain forward {",
         "    type filter hook forward priority filter; policy drop;",
-        f"    iifname {lan} oifname {wan} ip saddr {cidr} ip daddr @allowed_destinations accept",
-        f"    iifname {lan} oifname {wan} ip saddr {cidr} ip daddr @blocked_destinations drop",
-        "    ct state established,related accept",
-        f"    iifname {lan} oifname {wan} ip saddr {cidr} accept",
+        f"    iifname {lan} oifname {wan} ip saddr {cidr} ip daddr @allowed_destinations counter name lan_to_wan accept",
+        f"    iifname {lan} oifname {wan} ip saddr {cidr} ip daddr @blocked_destinations counter name blocked_traffic drop",
+        "    ct state established,related counter name lan_to_wan accept",
+        f"    iifname {lan} oifname {wan} ip saddr {cidr} counter name lan_to_wan accept",
         "  }",
         "}",
         "table ip kira_nat {",
@@ -273,6 +276,7 @@ def apply_config(config, config_path=DEFAULT_CONFIG):
     command([ip, "link", "set", "dev", config["lan_interface"], "up"])
     command([nft, "-f", "-"], rules)
     command([sysctl, "-w", "net.ipv4.ip_forward=1"])
+    write_status(config)
 
 
 def sync_policy(config):
@@ -290,6 +294,7 @@ def sync_policy(config):
         active = subprocess.run(["systemctl", "is-active", "--quiet", "kira-dhcp.service"], capture_output=True)
         if active.returncode == 0:
             command(["systemctl", "restart", "kira-dhcp.service"])
+    write_status(config)
     return policies
 
 
@@ -307,6 +312,13 @@ def stop_gateway(config):
     network = config["lan_network"]
     subprocess.run([ip, "address", "del", f"{config['lan_address']}/{network.prefixlen}", "dev", config["lan_interface"]], text=True, capture_output=True)
     command([sysctl, "-w", "net.ipv4.ip_forward=0"])
+    write_status(config)
+
+
+def counter_values(nft, name):
+    result = subprocess.run([nft, "list", "counter", "inet", "kira", name], text=True, capture_output=True)
+    match = re.search(r"packets\s+(\d+)\s+bytes\s+(\d+)", result.stdout)
+    return {"packets": int(match.group(1)), "bytes": int(match.group(2))} if match else {"packets": 0, "bytes": 0}
 
 
 def gateway_status(config):
@@ -333,13 +345,22 @@ def gateway_status(config):
     policies = active_ip_policies(config["database_path"])
     result["active_ip_allow_rules"] = len(policies["allow"])
     result["active_ip_block_rules"] = len(policies["block"])
+    result["forwarded"] = counter_values(nft, "lan_to_wan")
+    result["blocked"] = counter_values(nft, "blocked_traffic")
     for family, name, key in (("inet", "kira", "filter_table"), ("ip", "kira_nat", "nat_table")):
         table = subprocess.run([nft, "list", "table", family, name], text=True, capture_output=True)
         result[key] = table.returncode == 0
     for service in ("kira-gateway.service", "kira-dhcp.service", "kira-policy-sync.timer"):
         active = subprocess.run([systemctl, "is-active", service], text=True, capture_output=True)
         result[service.removesuffix(".service")] = active.stdout.strip() or "inactive"
-    print(json.dumps(result, indent=2))
+    result["available"] = True
+    result["active"] = all((result["wan_default_route"], result["ipv4_forwarding"], result["filter_table"], result["nat_table"])) and result["kira-gateway"] == "active" and result["kira-dhcp"] == "active"
+    result["last_updated"] = datetime.now().astimezone().isoformat()
+    return result
+
+
+def write_status(config):
+    return atomic_write(STATUS_FILE, json.dumps(gateway_status(config), indent=2) + "\n", 0o644)
 
 
 def main():
@@ -356,7 +377,7 @@ def main():
             print(render_dhcp(config), end="")
             return 0
         if options.action == "status":
-            gateway_status(config)
+            print(json.dumps(gateway_status(config), indent=2))
             return 0
         if options.action == "sync":
             policies = sync_policy(config)

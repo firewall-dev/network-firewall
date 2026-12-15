@@ -17,6 +17,8 @@ from urllib.error import URLError, HTTPError
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("KIRA_DB_PATH", str(ROOT / "kira.sqlite3"))).expanduser()
+GATEWAY_STATUS = Path(os.environ.get("KIRA_GATEWAY_STATUS_PATH", "/run/kira/gateway-status.json"))
+GATEWAY_LEASES = Path(os.environ.get("KIRA_GATEWAY_LEASES_PATH", "/var/lib/misc/kira-dnsmasq.leases"))
 HOST, PORT = "127.0.0.1", 8765
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$")
 TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
@@ -24,6 +26,66 @@ DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 AGH_BEGIN = "# KIRA managed rules BEGIN"
 AGH_END = "# KIRA managed rules END"
 ADGUARD_SYNC_LOCK = threading.Lock()
+
+def gateway_runtime_status():
+    unavailable = {"available": False, "active": False, "stale": False}
+    try:
+        with GATEWAY_STATUS.open(encoding="utf-8") as source:
+            status = json.load(source)
+        if not isinstance(status, dict) or not isinstance(status.get("last_updated"), str):
+            return unavailable
+        updated = datetime.fromisoformat(status["last_updated"])
+        age = (datetime.now().astimezone() - updated.astimezone()).total_seconds()
+        status["stale"] = bool(status.get("active")) and age > 150
+        if status["stale"]:
+            status["active"] = False
+        return status
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return unavailable
+
+def gateway_dhcp_clients():
+    if not GATEWAY_LEASES.is_file():
+        return {"available": False, "clients": []}
+    if GATEWAY_LEASES.stat().st_size > 1_048_576:
+        return {"available": False, "clients": [], "error": "DHCP lease file is too large"}
+    with database() as db:
+        devices = [dict(row) for row in db.execute("SELECT name,address,mac,profile FROM devices")]
+    by_mac = {row["mac"].lower().replace("-", ":"): row for row in devices if row["mac"]}
+    by_ip = {row["address"]: row for row in devices if row["address"]}
+    clients = []
+    now = time.time()
+    try:
+        with GATEWAY_LEASES.open(encoding="utf-8", errors="replace") as source:
+            for line in source:
+                if len(clients) >= 1000:
+                    break
+                fields = line.split(maxsplit=4)
+                if len(fields) < 4:
+                    continue
+                try:
+                    expires = int(fields[0])
+                    mac = fields[1].lower().replace("-", ":")
+                    address = str(ip_address(fields[2]))
+                except (ValueError, TypeError):
+                    continue
+                if ip_address(address).version != 4 or not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+                    continue
+                if expires not in (0, 0x7FFFFFFF) and expires <= now:
+                    continue
+                device = by_mac.get(mac) or by_ip.get(address) or {}
+                hostname = fields[3] if fields[3] not in ("*", "-") else ""
+                clients.append({
+                    "address": address,
+                    "mac": mac,
+                    "hostname": hostname[:255],
+                    "expires_at": "Static" if expires in (0, 0x7FFFFFFF) else datetime.fromtimestamp(expires).astimezone().isoformat(timespec="minutes"),
+                    "device_name": device.get("name", ""),
+                    "profile": device.get("profile", ""),
+                })
+    except OSError:
+        return {"available": False, "clients": []}
+    clients.sort(key=lambda client: (client["device_name"] or client["hostname"] or client["address"]).casefold())
+    return {"available": True, "clients": clients}
 
 def adguard_config():
     url = os.environ.get("KIRA_ADGUARD_URL", "").strip().rstrip("/")
@@ -477,6 +539,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"devices": rows})
         if path == "/api/adguard/status":
             return self.send_json({"configured": adguard_config() is not None, "automatic_sync": os.environ.get("KIRA_ADGUARD_AUTO_SYNC", "").strip().lower() in ("1", "true", "yes")})
+        if path == "/api/gateway/status":
+            return self.send_json(gateway_runtime_status())
+        if path == "/api/gateway/clients":
+            try:
+                return self.send_json(gateway_dhcp_clients())
+            except (OSError, sqlite3.Error) as error:
+                return self.send_json({"error": f"Could not read KIRA gateway DHCP leases: {error}"}, 500)
         if path == "/api/profiles":
             with database() as db:
                 rows = [dict(row) for row in db.execute("SELECT * FROM profiles ORDER BY name COLLATE NOCASE")]
@@ -497,9 +566,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/rules":
             with database() as db:
                 rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
-            return self.send_json({"rules": rows, "enforcement": "not_configured"})
+            return self.send_json({"rules": rows, "gateway": gateway_runtime_status()})
         if path == "/api/health":
-            return self.send_json({"status": "ok", "enforcement": "not_configured"})
+            return self.send_json({"status": "ok", "gateway": gateway_runtime_status()})
         if path == "/exports/adguard-filter.txt":
             with database() as db:
                 rows = list(db.execute("SELECT rule_type,target,action,schedule_enabled FROM rules ORDER BY target"))
@@ -701,6 +770,6 @@ if __name__ == "__main__":
     with database():
         pass
     print(f"KIRA local dashboard: http://{HOST}:{PORT}")
-    print("Local rule management only; no firewall or DNS enforcement is configured.")
+    print("Dashboard API bound to loopback; gateway and DNS enforcement are managed separately.")
     threading.Thread(target=adguard_scheduler, daemon=True, name="adguard-scheduler").start()
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
