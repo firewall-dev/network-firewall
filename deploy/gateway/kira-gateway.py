@@ -11,12 +11,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from datetime import datetime, time
 from urllib.parse import quote
 
 DEFAULT_CONFIG = Path("/etc/kira/gateway.json")
 DNSMASQ_CONFIG = Path("/etc/kira/dnsmasq.conf")
 STATUS_FILE = Path("/run/kira/gateway-status.json")
+SESSION_FILE = Path("/run/kira/gateway-session-id")
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
 
 
@@ -58,6 +60,9 @@ def load_config(path):
     database_path = Path(database_value)
     if not database_path.is_absolute() and not database_value.startswith("/"):
         raise ValueError("database_path must be an absolute path")
+    traffic_value = data.get("traffic_database_path", "/var/lib/kira/gateway-traffic.sqlite3")
+    if not isinstance(traffic_value, str) or not Path(traffic_value).is_absolute():
+        raise ValueError("traffic_database_path must be an absolute path")
     return {
         "wan_interface": wan,
         "lan_interface": lan,
@@ -67,6 +72,7 @@ def load_config(path):
         "dhcp_end": last,
         "dns_servers": dns_servers,
         "database_path": database_path,
+        "traffic_database_path": Path(traffic_value),
     }
 
 
@@ -325,6 +331,7 @@ def apply_config(config, config_path=DEFAULT_CONFIG):
     command([ip, "link", "set", "dev", config["lan_interface"], "up"])
     command([nft, "-f", "-"], rules)
     command([sysctl, "-w", "net.ipv4.ip_forward=1"])
+    atomic_write(SESSION_FILE, str(uuid.uuid4()) + "\n", 0o644)
     write_status(config)
 
 
@@ -364,6 +371,7 @@ def stop_gateway(config):
     sysctl = shutil.which("sysctl")
     if not all((nft, ip, sysctl)):
         raise RuntimeError("Install iproute2, nftables, and procps before stopping the gateway")
+    write_status(config)
     for family, name in (("inet", "kira"), ("ip", "kira_nat")):
         result = subprocess.run([nft, "delete", "table", family, name], text=True, capture_output=True)
         if result.returncode != 0 and "No such file or directory" not in result.stderr:
@@ -403,6 +411,10 @@ def gateway_status(config):
         ),
         "ipv4_forwarding": forwarding.stdout.strip() == "1",
     }
+    try:
+        result["session_id"] = SESSION_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        result["session_id"] = ""
     policies = active_ip_policies(config["database_path"])
     result["active_ip_allow_rules"] = len(policies["allow"])
     result["active_ip_block_rules"] = len(policies["block"])
@@ -428,7 +440,15 @@ def gateway_status(config):
 
 
 def write_status(config):
-    return atomic_write(STATUS_FILE, json.dumps(gateway_status(config), indent=2) + "\n", 0o644)
+    status = gateway_status(config)
+    try:
+        from traffic_store import record_snapshot
+        record_snapshot(config["traffic_database_path"], status.get("session_id"), status["devices"])
+        status["traffic_history_available"] = True
+    except (OSError, ValueError, sqlite3.Error) as error:
+        status["traffic_history_available"] = False
+        status["traffic_history_error"] = str(error)[:240]
+    return atomic_write(STATUS_FILE, json.dumps(status, indent=2) + "\n", 0o644)
 
 
 def main():
