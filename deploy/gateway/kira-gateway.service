@@ -1,0 +1,12 @@
+[Unit]
+Description=KIRA IPv4 gateway firewall
+Wants=network-online.target
+After=network-online.target nftables.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/kira/deploy/gateway/kira-gateway.py apply --config /etc/kira/gateway.json
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
