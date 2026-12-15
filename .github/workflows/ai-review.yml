@@ -1,0 +1,89 @@
+name: AI code review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: AI code review
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout base branch reviewer code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Checkout pull request commits
+        uses: actions/checkout@v7
+        with:
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure base and head commits are available
+        working-directory: pr
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"
+          fi
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "+refs/heads/$BASE_REF:refs/remotes/origin/base"
+          fi
+
+      - name: Select review agent code
+        id: agent-code
+        run: |
+          if [ -d base/review_agent ] && [ -f base/requirements-review.txt ]; then
+            echo "dir=base" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::AI reviewer is not on the base branch yet; bootstrapping from the pull request copy"
+            echo "dir=pr" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: ${{ steps.agent-code.outputs.dir }}/requirements-review.txt
+
+      - name: Install review agent dependencies
+        run: python -m pip install -r "${{ steps.agent-code.outputs.dir }}/requirements-review.txt"
+
+      - name: Run AI review
+        env:
+          AI_REVIEW_API_KEY: ${{ secrets.AI_REVIEW_API_KEY }}
+          AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL || 'openai:gpt-4o-mini' }}
+          AI_REVIEW_BASE_URL: ${{ vars.AI_REVIEW_BASE_URL }}
+          AI_REVIEW_AUTO_APPROVE: ${{ vars.AI_REVIEW_AUTO_APPROVE }}
+          AI_REVIEW_BLOCKING: ${{ vars.AI_REVIEW_BLOCKING }}
+          GITHUB_TOKEN: ${{ secrets.REVIEW_OWNER_TOKEN || github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PYTHONPATH: ${{ github.workspace }}/${{ steps.agent-code.outputs.dir }}
+        run: |
+          python -m review_agent \
+            --repo-root "$GITHUB_WORKSPACE/pr" \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA"

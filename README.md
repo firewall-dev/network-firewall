@@ -55,6 +55,38 @@ npm run build
 
 GitHub Actions runs these checks for pushes and pull requests.
 
+## AI pull request review
+
+`.github/workflows/ai-review.yml` runs a LangChain review agent on every non-draft pull request before merge. It reads the pull request diff, surrounding code, and tests with read-only git tools, then posts a GitHub review as feedback with inline comments on changed lines and any additional findings in the review body. When the verdict is `REQUEST_CHANGES` (or a critical/high finding is present), the check exits non-zero so branch protection can block merging.
+
+The workflow runs reviewer code from the base branch and treats the pull request checkout as read-only data. Until this workflow first lands on the base branch, it bootstraps itself from the pull request copy.
+
+### Enable it
+
+1. Add repository secrets in *Settings → Secrets and variables → Actions*:
+   - `AI_REVIEW_API_KEY`: API key for the model provider (OpenAI by default).
+   - `REVIEW_OWNER_TOKEN` (optional): fine-grained personal access token for the repository owner with *Pull requests: Read and write* and *Issues: Read and write*. When set, reviews and comments are posted as the owner account. If omitted, the workflow falls back to `GITHUB_TOKEN` (`github-actions[bot]`) with the workflow's `pull-requests: write` and `issues: write` permissions.
+2. Optional repository variables:
+   - `AI_REVIEW_MODEL`: LangChain model string, default `openai:gpt-4o-mini`. For example `openai:gpt-4o`, or `anthropic:claude-sonnet-4-5` after adding `langchain-anthropic` to `requirements-review.txt`. Use `openai:<model>` with `AI_REVIEW_BASE_URL` for OpenAI-compatible endpoints.
+   - `AI_REVIEW_BASE_URL`: base URL for an OpenAI-compatible API.
+   - `AI_REVIEW_AUTO_APPROVE`: set to `true` to submit an `APPROVE` review when no blocking issues are found. By default clean reviews are posted as `COMMENT`.
+   - `AI_REVIEW_BLOCKING`: set to `false` to post findings without failing the check (default `true`).
+3. Optional: require the `AI code review` status check in branch protection for `main` so the check must pass before merging.
+
+If `AI_REVIEW_API_KEY` is not configured (including for fork pull requests, where repository secrets are unavailable), the workflow logs a skip notice and exits successfully instead of failing the pull request. Findings are AI-generated; verify them before applying changes.
+
+### Run locally
+
+```powershell
+py -m venv .venv
+.venv\Scripts\pip install -r requirements-review.txt
+git fetch origin main
+$env:OPENAI_API_KEY = "sk-..."
+.venv\Scripts\py -m review_agent --base origin/main --head HEAD --dry-run
+```
+
+`--dry-run` prints the review body and inline comments without contacting GitHub. Without `--dry-run`, set `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, and `PR_NUMBER` to post through the GitHub API. The reviewer implementation lives in `review_agent/`; its pure tests run with the backend suite, and the LangChain integration tests run in the `Review agent tests` CI job after installing `requirements-review.txt`.
+
 ## Deployment
 
 The manual GitHub Actions deployment workflow expects an existing Debian host and a `production` environment with its SSH secrets configured. It does not create a server. The dashboard remains bound to loopback on that host; connect through an SSH tunnel. Review `deploy/` and `.github/workflows/deploy.yml` before setting up deployment.
