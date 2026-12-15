@@ -23,6 +23,21 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
 
+  review-agent-tests:
+    name: Review agent tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-review.txt
+      - name: Install review agent dependencies
+        run: python -m pip install -r requirements-review.txt
+      - name: Run review agent tests
+        run: python -m unittest discover -s tests -p "test_review_agent.py" -v
+
   frontend-build:
     name: React and TypeScript build
     runs-on: ubuntu-latest

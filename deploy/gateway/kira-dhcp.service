@@ -1,0 +1,13 @@
+[Unit]
+Description=KIRA downstream DHCP service
+Requires=kira-gateway.service
+After=network-online.target kira-gateway.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/kira/dnsmasq.conf
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
