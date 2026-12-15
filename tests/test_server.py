@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
+from datetime import datetime
 
 import server
 
@@ -91,6 +92,27 @@ class RuleValidationTests(unittest.TestCase):
         self.assertEqual(request.get_method(), "POST")
         self.assertEqual(request.get_header("Content-type"), "application/json")
         self.assertTrue(request.get_header("Authorization").startswith("Basic "))
+
+    def test_adguard_schedule_evaluates_regular_windows_and_weekdays(self):
+        rule = {"rule_type":"domain", "target":"scheduled.example", "action":"block", "schedule_enabled":1, "schedule_days":"mon,wed", "start_time":"21:00", "end_time":"22:00"}
+        self.assertTrue(server.schedule_is_active(rule, datetime(2026, 12, 14, 21, 30)))
+        self.assertFalse(server.schedule_is_active(rule, datetime(2026, 12, 15, 21, 30)))
+        self.assertFalse(server.schedule_is_active(rule, datetime(2026, 12, 14, 22, 0)))
+
+    def test_adguard_schedule_handles_overnight_windows_from_selected_start_day(self):
+        rule = {"rule_type":"domain", "target":"night.example", "action":"allow", "schedule_enabled":1, "schedule_days":"mon", "start_time":"21:00", "end_time":"07:00"}
+        self.assertTrue(server.schedule_is_active(rule, datetime(2026, 12, 14, 23, 0)))
+        self.assertTrue(server.schedule_is_active(rule, datetime(2026, 12, 15, 6, 59)))
+        self.assertFalse(server.schedule_is_active(rule, datetime(2026, 12, 15, 7, 0)))
+        self.assertFalse(server.schedule_is_active(rule, datetime(2026, 12, 16, 6, 0)))
+
+    def test_active_adguard_render_omits_inactive_schedules_and_ip(self):
+        rules = [
+            {"rule_type":"domain", "target":"always.example", "action":"block", "schedule_enabled":0, "schedule_days":"", "start_time":"", "end_time":""},
+            {"rule_type":"domain", "target":"scheduled.example", "action":"allow", "schedule_enabled":1, "schedule_days":"mon", "start_time":"20:00", "end_time":"21:00"},
+            {"rule_type":"ip", "target":"192.0.2.1", "action":"block", "schedule_enabled":0, "schedule_days":"", "start_time":"", "end_time":""},
+        ]
+        self.assertEqual(server.render_active_adguard_rules(rules, datetime(2026, 12, 14, 20, 30)), ["||always.example^", "@@||scheduled.example^"])
 
 
 class DatabaseMigrationTests(unittest.TestCase):

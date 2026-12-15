@@ -9,6 +9,9 @@ import os
 import re
 import sqlite3
 import base64
+import threading
+import time
+from datetime import datetime, time as wall_time
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
 
@@ -20,6 +23,7 @@ TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 AGH_BEGIN = "# KIRA managed rules BEGIN"
 AGH_END = "# KIRA managed rules END"
+ADGUARD_SYNC_LOCK = threading.Lock()
 
 def adguard_config():
     url = os.environ.get("KIRA_ADGUARD_URL", "").strip().rstrip("/")
@@ -45,6 +49,32 @@ def merge_adguard_rules(existing, managed):
         existing = existing[:begins[0]] + existing[ends[0] + 1:]
     return existing + [AGH_BEGIN, *managed, AGH_END]
 
+def schedule_is_active(rule, now):
+    if not rule["schedule_enabled"]:
+        return True
+    days = rule["schedule_days"].split(",") if isinstance(rule["schedule_days"], str) else rule["schedule_days"]
+    start = wall_time.fromisoformat(rule["start_time"])
+    end = wall_time.fromisoformat(rule["end_time"])
+    current = now.timetz().replace(tzinfo=None)
+    weekday = now.weekday()
+    if start < end:
+        return DAYS[weekday] in days and start <= current < end
+    if current >= start:
+        return DAYS[weekday] in days
+    previous_day = DAYS[(weekday - 1) % 7]
+    return current < end and previous_day in days
+
+def render_active_adguard_rules(rules, now=None):
+    now = now or datetime.now()
+    lines = []
+    for row in rules:
+        item = dict(row)
+        if item["rule_type"] != "domain" or not schedule_is_active(item, now):
+            continue
+        prefix = "@@" if item["action"] == "allow" else ""
+        lines.append(f"{prefix}||{item['target']}^")
+    return lines
+
 def adguard_request(config, path, payload=None):
     url, username, password = config
     token = base64.b64encode(f"{username}:{password}".encode()).decode()
@@ -52,6 +82,29 @@ def adguard_request(config, path, payload=None):
     request = Request(url + path, data=data, headers={"Authorization": f"Basic {token}", "Accept": "application/json", **({"Content-Type": "application/json"} if data else {})}, method="POST" if data else "GET")
     with urlopen(request, timeout=8) as response:
         return json.loads(response.read())
+
+def sync_adguard_rules():
+    config = adguard_config()
+    if config is None:
+        raise RuntimeError("AdGuard Home is not configured")
+    with ADGUARD_SYNC_LOCK:
+        with database() as db:
+            rows = list(db.execute("SELECT rule_type,target,action,schedule_enabled,schedule_days,start_time,end_time FROM rules ORDER BY target"))
+        managed = render_active_adguard_rules(rows)
+        status = adguard_request(config, "/control/filtering/status")
+        merged = merge_adguard_rules(status.get("user_rules"), managed)
+        if merged != status["user_rules"]:
+            adguard_request(config, "/control/filtering/set_rules", {"rules": merged})
+        return {"synced": len(managed), "preserved": len(merged) - len(managed) - 2}
+
+def adguard_scheduler():
+    while True:
+        if os.environ.get("KIRA_ADGUARD_AUTO_SYNC", "").strip().lower() in ("1", "true", "yes") and adguard_config():
+            try:
+                sync_adguard_rules()
+            except Exception as error:
+                print(f"AdGuard scheduled sync failed: {error}")
+        time.sleep(60)
 
 def connect():
     db = sqlite3.connect(DB)
@@ -173,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/api/adguard/status":
-            return self.send_json({"configured": adguard_config() is not None, "active_rules_only": True})
+            return self.send_json({"configured": adguard_config() is not None, "automatic_sync": os.environ.get("KIRA_ADGUARD_AUTO_SYNC", "").strip().lower() in ("1", "true", "yes")})
         if path == "/api/rules":
             with database() as db:
                 rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
@@ -236,14 +289,7 @@ class Handler(BaseHTTPRequestHandler):
             if config is None:
                 return self.send_json({"error": "AdGuard Home is not configured. Set KIRA_ADGUARD_URL, KIRA_ADGUARD_USERNAME, and KIRA_ADGUARD_PASSWORD on the server."}, 503)
             try:
-                with database() as db:
-                    rows = list(db.execute("SELECT rule_type,target,action,schedule_enabled FROM rules ORDER BY target"))
-                rendered = render_adguard_filter(rows).splitlines()
-                managed = [line for line in rendered if line and not line.startswith("!")]
-                status = adguard_request(config, "/control/filtering/status")
-                merged = merge_adguard_rules(status.get("user_rules"), managed)
-                adguard_request(config, "/control/filtering/set_rules", {"rules": merged})
-                return self.send_json({"synced": len(managed), "preserved": len(merged) - len(managed) - 2})
+                return self.send_json(sync_adguard_rules())
             except (HTTPError, URLError, TimeoutError, OSError, ValueError, TypeError, json.JSONDecodeError) as e:
                 return self.send_json({"error": f"AdGuard Home sync failed: {e}"}, 502)
         if path == "/api/rules":
@@ -290,4 +336,5 @@ if __name__ == "__main__":
         pass
     print(f"KIRA local dashboard: http://{HOST}:{PORT}")
     print("Local rule management only; no firewall or DNS enforcement is configured.")
+    threading.Thread(target=adguard_scheduler, daemon=True, name="adguard-scheduler").start()
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
