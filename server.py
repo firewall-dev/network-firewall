@@ -17,6 +17,7 @@ from urllib.error import URLError, HTTPError
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("KIRA_DB_PATH", str(ROOT / "kira.sqlite3"))).expanduser()
+GATEWAY_STATUS = Path(os.environ.get("KIRA_GATEWAY_STATUS_PATH", "/run/kira/gateway-status.json"))
 HOST, PORT = "127.0.0.1", 8765
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$")
 TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
@@ -24,6 +25,22 @@ DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 AGH_BEGIN = "# KIRA managed rules BEGIN"
 AGH_END = "# KIRA managed rules END"
 ADGUARD_SYNC_LOCK = threading.Lock()
+
+def gateway_runtime_status():
+    unavailable = {"available": False, "active": False, "stale": False}
+    try:
+        with GATEWAY_STATUS.open(encoding="utf-8") as source:
+            status = json.load(source)
+        if not isinstance(status, dict) or not isinstance(status.get("last_updated"), str):
+            return unavailable
+        updated = datetime.fromisoformat(status["last_updated"])
+        age = (datetime.now().astimezone() - updated.astimezone()).total_seconds()
+        status["stale"] = bool(status.get("active")) and age > 150
+        if status["stale"]:
+            status["active"] = False
+        return status
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return unavailable
 
 def adguard_config():
     url = os.environ.get("KIRA_ADGUARD_URL", "").strip().rstrip("/")
@@ -477,6 +494,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"devices": rows})
         if path == "/api/adguard/status":
             return self.send_json({"configured": adguard_config() is not None, "automatic_sync": os.environ.get("KIRA_ADGUARD_AUTO_SYNC", "").strip().lower() in ("1", "true", "yes")})
+        if path == "/api/gateway/status":
+            return self.send_json(gateway_runtime_status())
         if path == "/api/profiles":
             with database() as db:
                 rows = [dict(row) for row in db.execute("SELECT * FROM profiles ORDER BY name COLLATE NOCASE")]
@@ -497,9 +516,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/rules":
             with database() as db:
                 rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
-            return self.send_json({"rules": rows, "enforcement": "not_configured"})
+            return self.send_json({"rules": rows, "gateway": gateway_runtime_status()})
         if path == "/api/health":
-            return self.send_json({"status": "ok", "enforcement": "not_configured"})
+            return self.send_json({"status": "ok", "gateway": gateway_runtime_status()})
         if path == "/exports/adguard-filter.txt":
             with database() as db:
                 rows = list(db.execute("SELECT rule_type,target,action,schedule_enabled FROM rules ORDER BY target"))
@@ -701,6 +720,6 @@ if __name__ == "__main__":
     with database():
         pass
     print(f"KIRA local dashboard: http://{HOST}:{PORT}")
-    print("Local rule management only; no firewall or DNS enforcement is configured.")
+    print("Dashboard API bound to loopback; gateway and DNS enforcement are managed separately.")
     threading.Thread(target=adguard_scheduler, daemon=True, name="adguard-scheduler").start()
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
