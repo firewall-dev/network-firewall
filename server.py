@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address, ip_network
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 import json
 import os
 import re
@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("KIRA_DB_PATH", str(ROOT / "kira.sqlite3"))).expanduser()
 GATEWAY_STATUS = Path(os.environ.get("KIRA_GATEWAY_STATUS_PATH", "/run/kira/gateway-status.json"))
 GATEWAY_LEASES = Path(os.environ.get("KIRA_GATEWAY_LEASES_PATH", "/var/lib/misc/kira-dnsmasq.leases"))
+GATEWAY_TRAFFIC_DB = Path(os.environ.get("KIRA_GATEWAY_TRAFFIC_PATH", "/var/lib/kira/gateway-traffic.sqlite3"))
 HOST, PORT = "127.0.0.1", 8765
 DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$")
 TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
@@ -52,6 +53,8 @@ def gateway_dhcp_clients():
         devices = [dict(row) for row in db.execute("SELECT name,address,mac,profile FROM devices")]
     by_mac = {row["mac"].lower().replace("-", ":"): row for row in devices if row["mac"]}
     by_ip = {row["address"]: row for row in devices if row["address"]}
+    runtime = gateway_runtime_status()
+    traffic_by_ip = {device.get("address"): device for device in runtime.get("devices", [])} if runtime.get("active") else {}
     clients = []
     now = time.time()
     try:
@@ -73,6 +76,7 @@ def gateway_dhcp_clients():
                 if expires not in (0, 0x7FFFFFFF) and expires <= now:
                     continue
                 device = by_mac.get(mac) or by_ip.get(address) or {}
+                traffic = traffic_by_ip.get(address)
                 hostname = fields[3] if fields[3] not in ("*", "-") else ""
                 clients.append({
                     "address": address,
@@ -81,11 +85,60 @@ def gateway_dhcp_clients():
                     "expires_at": "Static" if expires in (0, 0x7FFFFFFF) else datetime.fromtimestamp(expires).astimezone().isoformat(timespec="minutes"),
                     "device_name": device.get("name", ""),
                     "profile": device.get("profile", ""),
+                    "traffic": {"upload": traffic.get("upload"), "download": traffic.get("download")} if traffic else None,
                 })
     except OSError:
         return {"available": False, "clients": []}
     clients.sort(key=lambda client: (client["device_name"] or client["hostname"] or client["address"]).casefold())
     return {"available": True, "clients": clients}
+
+def gateway_traffic_history(range_name="24h", device_id=None, now=None):
+    ranges = {"24h": 24 * 3600, "7d": 7 * 86400, "30d": 30 * 86400}
+    if range_name not in ranges:
+        raise ValueError("range must be 24h, 7d, or 30d")
+    if not GATEWAY_TRAFFIC_DB.is_file():
+        return {"available": False, "range": range_name, "devices": [], "samples": []}
+    now = int(time.time() if now is None else now)
+    duration = ranges[range_name]
+    interval = 300 if range_name == "24h" else 3600
+    start = now - duration
+    start_bucket = start // interval * interval
+    end_bucket = now // interval * interval
+    uri = "file:" + quote(str(GATEWAY_TRAFFIC_DB.resolve()).replace("\\", "/"), safe="/:\\") + "?mode=ro"
+    with sqlite3.connect(uri, uri=True, timeout=2) as db:
+        db.row_factory = sqlite3.Row
+        devices = [dict(row) for row in db.execute("""
+            SELECT d.device_id AS id,d.name,d.profile,d.address,d.mac,
+              COALESCE(SUM(s.upload_bytes),0) AS upload_bytes,
+              COALESCE(SUM(s.download_bytes),0) AS download_bytes
+            FROM traffic_devices d LEFT JOIN traffic_samples s
+            ON s.device_id=d.device_id AND s.bucket_start>=? AND s.bucket_start<=?
+            GROUP BY d.device_id,d.name,d.profile,d.address,d.mac
+            ORDER BY upload_bytes+download_bytes DESC,d.name COLLATE NOCASE
+        """, (start_bucket, end_bucket))]
+        if device_id is None:
+            return {"available": True, "range": range_name, "devices": devices, "samples": []}
+        selected = next((item for item in devices if item["id"] == device_id), None)
+        if selected is None:
+            raise KeyError("No traffic history for that device")
+        rows = db.execute("""
+            SELECT (bucket_start / ?)*? AS bucket,
+              SUM(upload_packets) AS upload_packets,SUM(upload_bytes) AS upload_bytes,
+              SUM(download_packets) AS download_packets,SUM(download_bytes) AS download_bytes
+            FROM traffic_samples WHERE device_id=? AND bucket_start>=? AND bucket_start<=?
+            GROUP BY bucket ORDER BY bucket
+        """, (interval, interval, device_id, start_bucket, end_bucket)).fetchall()
+    by_bucket = {row["bucket"]: dict(row) for row in rows}
+    samples = []
+    for bucket in range(start_bucket, end_bucket + 1, interval):
+        row = by_bucket.get(bucket, {})
+        samples.append({
+            "time": datetime.fromtimestamp(bucket).astimezone().isoformat(timespec="minutes"),
+            "upload_packets": row.get("upload_packets", 0), "upload_bytes": row.get("upload_bytes", 0),
+            "download_packets": row.get("download_packets", 0), "download_bytes": row.get("download_bytes", 0),
+        })
+    return {"available": True, "range": range_name, "interval_seconds": interval,
+            "device": selected, "devices": devices, "samples": samples}
 
 def adguard_config():
     url = os.environ.get("KIRA_ADGUARD_URL", "").strip().rstrip("/")
@@ -525,7 +578,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("Send valid JSON (maximum 64 KB)") from e
 
     def do_GET(self):
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         if path == "/api/adguard/activity":
             try:
                 return self.send_json(adguard_activity())
@@ -546,6 +600,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(gateway_dhcp_clients())
             except (OSError, sqlite3.Error) as error:
                 return self.send_json({"error": f"Could not read KIRA gateway DHCP leases: {error}"}, 500)
+        if path == "/api/gateway/traffic":
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            range_name = query.get("range", ["24h"])[0]
+            raw_device = query.get("device_id", [None])[0]
+            try:
+                device_id = int(raw_device) if raw_device not in (None, "") else None
+                if device_id is not None and device_id < 1:
+                    raise ValueError("device_id must be a positive integer")
+                return self.send_json(gateway_traffic_history(range_name, device_id))
+            except KeyError as error:
+                return self.send_json({"error": str(error)}, 404)
+            except ValueError as error:
+                return self.send_json({"error": str(error)}, 400)
+            except (OSError, sqlite3.Error) as error:
+                return self.send_json({"error": f"Could not read gateway traffic history: {error}"}, 503)
         if path == "/api/profiles":
             with database() as db:
                 rows = [dict(row) for row in db.execute("SELECT * FROM profiles ORDER BY name COLLATE NOCASE")]

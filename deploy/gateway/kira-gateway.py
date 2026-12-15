@@ -11,12 +11,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from datetime import datetime, time
 from urllib.parse import quote
 
 DEFAULT_CONFIG = Path("/etc/kira/gateway.json")
 DNSMASQ_CONFIG = Path("/etc/kira/dnsmasq.conf")
 STATUS_FILE = Path("/run/kira/gateway-status.json")
+SESSION_FILE = Path("/run/kira/gateway-session-id")
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
 
 
@@ -58,6 +60,9 @@ def load_config(path):
     database_path = Path(database_value)
     if not database_path.is_absolute() and not database_value.startswith("/"):
         raise ValueError("database_path must be an absolute path")
+    traffic_value = data.get("traffic_database_path", "/var/lib/kira/gateway-traffic.sqlite3")
+    if not isinstance(traffic_value, str) or not Path(traffic_value).is_absolute():
+        raise ValueError("traffic_database_path must be an absolute path")
     return {
         "wan_interface": wan,
         "lan_interface": lan,
@@ -67,6 +72,7 @@ def load_config(path):
         "dhcp_end": last,
         "dns_servers": dns_servers,
         "database_path": database_path,
+        "traffic_database_path": Path(traffic_value),
     }
 
 
@@ -148,7 +154,48 @@ def device_reservations(database_path, lan_network, lan_address):
     return sorted(reservations, key=lambda item: (int(item[1]), item[0]))
 
 
-def render_rules(config, existing_tables=(), policies=None):
+def gateway_devices(database_path, lan_network, lan_address):
+    if not database_path.is_file():
+        return []
+    try:
+        with sqlite3.connect(f"file:{quote(database_path.as_posix(), safe='/')}?mode=ro", uri=True) as db:
+            rows = db.execute("SELECT id,name,address,mac,profile FROM devices WHERE address != ''").fetchall()
+    except sqlite3.OperationalError as error:
+        if "no such table: devices" in str(error):
+            return []
+        raise
+    devices = []
+    for device_id, name, address, mac, profile in rows:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        if ip.version != 4 or ip not in lan_network or ip in (lan_network.network_address, lan_network.broadcast_address) or ip == lan_address:
+            continue
+        devices.append({"id": int(device_id), "name": name, "address": str(ip), "mac": mac, "profile": profile})
+    return sorted(devices, key=lambda device: device["id"])
+
+
+def render_device_sync(previous, devices, config):
+    previous = {int(item["id"]): item for item in previous if isinstance(item, dict) and str(item.get("id", "")).isdigit()}
+    current = {int(item["id"]): item for item in devices}
+    if {key: item["address"] for key, item in previous.items()} == {key: item["address"] for key, item in current.items()}:
+        return ""
+    lan = nft_quote(config["lan_interface"])
+    wan = nft_quote(config["wan_interface"])
+    lines = ["flush chain inet kira device_counters"]
+    for device_id in previous.keys() - current.keys():
+        lines.extend((f"delete counter inet kira device_{device_id}_up", f"delete counter inet kira device_{device_id}_down"))
+    for device_id in current.keys() - previous.keys():
+        lines.extend((f"add counter inet kira device_{device_id}_up", f"add counter inet kira device_{device_id}_down"))
+    for device_id, device in current.items():
+        address = device["address"]
+        lines.append(f"add rule inet kira device_counters iifname {lan} ip saddr {address} counter name device_{device_id}_up")
+        lines.append(f"add rule inet kira device_counters iifname {wan} ip daddr {address} ct state established,related counter name device_{device_id}_down")
+    return "\n".join(lines) + "\n"
+
+
+def render_rules(config, existing_tables=(), policies=None, devices=()):
     wan = nft_quote(config["wan_interface"])
     lan = nft_quote(config["lan_interface"])
     cidr = config["lan_network"]
@@ -167,6 +214,11 @@ def render_rules(config, existing_tables=(), policies=None):
     lines.extend((
         "  counter lan_to_wan { }",
         "  counter blocked_traffic { }",
+        *(line for device in devices for line in (f"  counter device_{device['id']}_up {{ }}", f"  counter device_{device['id']}_down {{ }}")),
+        "  chain device_counters {",
+        *(f"    iifname {nft_quote(config['lan_interface'])} ip saddr {device['address']} counter name device_{device['id']}_up" for device in devices),
+        *(f"    iifname {nft_quote(config['wan_interface'])} ip daddr {device['address']} ct state established,related counter name device_{device['id']}_down" for device in devices),
+        "  }",
         "  chain input {",
         "    type filter hook input priority filter; policy drop;",
         '    iifname "lo" accept',
@@ -176,8 +228,10 @@ def render_rules(config, existing_tables=(), policies=None):
         "  }",
         "  chain forward {",
         "    type filter hook forward priority filter; policy drop;",
+        f"    iifname {lan} ip saddr {cidr} ip daddr @blocked_destinations counter name blocked_traffic drop",
+        f"    iifname {lan} jump device_counters",
+        f"    iifname {wan} jump device_counters",
         f"    iifname {lan} oifname {wan} ip saddr {cidr} ip daddr @allowed_destinations counter name lan_to_wan accept",
-        f"    iifname {lan} oifname {wan} ip saddr {cidr} ip daddr @blocked_destinations counter name blocked_traffic drop",
         "    ct state established,related counter name lan_to_wan accept",
         f"    iifname {lan} oifname {wan} ip saddr {cidr} counter name lan_to_wan accept",
         "  }",
@@ -270,12 +324,14 @@ def apply_config(config, config_path=DEFAULT_CONFIG):
         elif "Operation not permitted" in check.stderr:
             raise RuntimeError(check.stderr.strip())
     policies = active_ip_policies(config["database_path"])
-    rules = render_rules(config, table_state, policies)
+    devices = gateway_devices(config["database_path"], config["lan_network"], config["lan_address"])
+    rules = render_rules(config, table_state, policies, devices)
     command([nft, "-c", "-f", "-"], rules)
     command([ip, "address", "replace", f"{config['lan_address']}/{config['lan_network'].prefixlen}", "dev", config["lan_interface"]])
     command([ip, "link", "set", "dev", config["lan_interface"], "up"])
     command([nft, "-f", "-"], rules)
     command([sysctl, "-w", "net.ipv4.ip_forward=1"])
+    atomic_write(SESSION_FILE, str(uuid.uuid4()) + "\n", 0o644)
     write_status(config)
 
 
@@ -288,6 +344,16 @@ def sync_policy(config):
     script = render_policy_sync(policies)
     command([nft, "-c", "-f", "-"], script)
     command([nft, "-f", "-"], script)
+    devices = gateway_devices(config["database_path"], config["lan_network"], config["lan_address"])
+    try:
+        previous_status = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+        previous_devices = previous_status.get("devices", []) if isinstance(previous_status, dict) else []
+    except (OSError, ValueError, json.JSONDecodeError):
+        previous_devices = []
+    device_script = render_device_sync(previous_devices, devices, config)
+    if device_script:
+        command([nft, "-c", "-f", "-"], device_script)
+        command([nft, "-f", "-"], device_script)
     reservations = device_reservations(config["database_path"], config["lan_network"], config["lan_address"])
     dhcp_config = render_dhcp(config, reservations)
     if atomic_write(DNSMASQ_CONFIG, dhcp_config, 0o640):
@@ -305,6 +371,7 @@ def stop_gateway(config):
     sysctl = shutil.which("sysctl")
     if not all((nft, ip, sysctl)):
         raise RuntimeError("Install iproute2, nftables, and procps before stopping the gateway")
+    write_status(config)
     for family, name in (("inet", "kira"), ("ip", "kira_nat")):
         result = subprocess.run([nft, "delete", "table", family, name], text=True, capture_output=True)
         if result.returncode != 0 and "No such file or directory" not in result.stderr:
@@ -315,10 +382,12 @@ def stop_gateway(config):
     write_status(config)
 
 
-def counter_values(nft, name):
-    result = subprocess.run([nft, "list", "counter", "inet", "kira", name], text=True, capture_output=True)
-    match = re.search(r"packets\s+(\d+)\s+bytes\s+(\d+)", result.stdout)
-    return {"packets": int(match.group(1)), "bytes": int(match.group(2))} if match else {"packets": 0, "bytes": 0}
+def all_counter_values(nft):
+    result = subprocess.run([nft, "list", "counters", "table", "inet", "kira"], text=True, capture_output=True)
+    values = {}
+    for name, packets, byte_count in re.findall(r"counter\s+([A-Za-z0-9_]+)\s*\{\s*packets\s+(\d+)\s+bytes\s+(\d+)", result.stdout, re.S):
+        values[name] = {"packets": int(packets), "bytes": int(byte_count)}
+    return values
 
 
 def gateway_status(config):
@@ -342,11 +411,22 @@ def gateway_status(config):
         ),
         "ipv4_forwarding": forwarding.stdout.strip() == "1",
     }
+    try:
+        result["session_id"] = SESSION_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        result["session_id"] = ""
     policies = active_ip_policies(config["database_path"])
     result["active_ip_allow_rules"] = len(policies["allow"])
     result["active_ip_block_rules"] = len(policies["block"])
-    result["forwarded"] = counter_values(nft, "lan_to_wan")
-    result["blocked"] = counter_values(nft, "blocked_traffic")
+    counters = all_counter_values(nft)
+    result["forwarded"] = counters.get("lan_to_wan", {"packets": 0, "bytes": 0})
+    result["blocked"] = counters.get("blocked_traffic", {"packets": 0, "bytes": 0})
+    devices = gateway_devices(config["database_path"], config["lan_network"], config["lan_address"])
+    result["devices"] = [{
+        **device,
+        "upload": counters.get(f"device_{device['id']}_up", {"packets": 0, "bytes": 0}),
+        "download": counters.get(f"device_{device['id']}_down", {"packets": 0, "bytes": 0}),
+    } for device in devices]
     for family, name, key in (("inet", "kira", "filter_table"), ("ip", "kira_nat", "nat_table")):
         table = subprocess.run([nft, "list", "table", family, name], text=True, capture_output=True)
         result[key] = table.returncode == 0
@@ -360,7 +440,15 @@ def gateway_status(config):
 
 
 def write_status(config):
-    return atomic_write(STATUS_FILE, json.dumps(gateway_status(config), indent=2) + "\n", 0o644)
+    status = gateway_status(config)
+    try:
+        from traffic_store import record_snapshot
+        record_snapshot(config["traffic_database_path"], status.get("session_id"), status["devices"])
+        status["traffic_history_available"] = True
+    except (OSError, ValueError, sqlite3.Error) as error:
+        status["traffic_history_available"] = False
+        status["traffic_history_error"] = str(error)[:240]
+    return atomic_write(STATUS_FILE, json.dumps(status, indent=2) + "\n", 0o644)
 
 
 def main():
