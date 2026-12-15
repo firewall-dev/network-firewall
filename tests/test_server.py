@@ -97,6 +97,21 @@ class RuleValidationTests(unittest.TestCase):
         self.assertEqual(actions, [])
         self.assertEqual(conflicts[0]["device"], "Laptop")
 
+    def test_activity_normalization_maps_devices_and_marks_blocked_reasons(self):
+        stats = {"num_dns_queries":100,"num_blocked_filtering":12,"num_replaced_safebrowsing":2,"num_replaced_parental":3,"avg_processing_time":0.012,"time_units":"hours","dns_queries":[10,20],"blocked_filtering":[1,2],"top_clients":[{"domain_or_ip":"192.168.1.4","count":15}],"top_queried_domains":[{"domain_or_ip":"video.example","count":40}],"top_blocked_domains":[{"domain_or_ip":"tracker.example","count":7}]}
+        querylog = {"data":[
+            {"time":"2026-12-15T12:00:00Z","question":{"name":"tracker.example"},"client":"192.168.1.4","reason":"FilteredBlackList","status":"NXDOMAIN"},
+            {"time":"2026-12-15T12:01:00Z","question":{"unicode_name":"example.org"},"client":"192.168.1.8","reason":"NotFilteredNotFound","status":"NOERROR"},
+        ]}
+        devices = [{"name":"Family TV","address":"192.168.1.4","adguard_client_name":"KIRA managed: Family TV [1]"}]
+        result = server.normalize_activity(stats, querylog, {"enabled":True}, devices)
+        self.assertEqual(result["summary"]["blocked_total"], 17)
+        self.assertEqual(result["summary"]["avg_processing_time_ms"], 12.0)
+        self.assertEqual(result["top_clients"][0]["name"], "Family TV")
+        self.assertEqual(result["requests"][0]["client"], "Family TV")
+        self.assertTrue(result["requests"][0]["blocked"])
+        self.assertFalse(result["requests"][1]["blocked"])
+
     def test_adguard_export_includes_static_domain_rules_only(self):
         content = server.render_adguard_filter([
             {"rule_type": "domain", "target": "blocked.example", "action": "block", "schedule_enabled": 0},
@@ -275,6 +290,21 @@ class DeviceApiTests(unittest.TestCase):
         self.assertEqual(updated["updated"], 1)
         self.assertEqual(sum(path == "/control/clients/add" for path, _ in calls), 1)
         self.assertEqual(sum(path == "/control/clients/update" for path, _ in calls), 1)
+
+    def test_monitoring_api_reads_only_stats_and_querylog(self):
+        stats = {"num_dns_queries":8,"num_blocked_filtering":1,"top_clients":[],"top_queried_domains":[],"top_blocked_domains":[]}
+        querylog = {"data":[{"question":{"name":"ads.example"},"client":"192.168.1.2","reason":"FilteredBlackList","time":"2026-12-15T12:00:00Z"}]}
+        responses = {"/control/stats":stats,"/control/querylog?limit=100":querylog,"/control/querylog/config":{"enabled":True}}
+        paths=[]
+        def fake_request(config,path,payload=None):
+            paths.append(path)
+            return responses[path]
+        with patch.object(server, "adguard_config", return_value=("https://agh.example", "user", "pass")), patch.object(server, "adguard_request", side_effect=fake_request):
+            status, activity = self.request("/api/adguard/activity")
+        self.assertEqual(status, 200)
+        self.assertEqual(activity["summary"]["num_dns_queries"], 8)
+        self.assertTrue(activity["requests"][0]["blocked"])
+        self.assertEqual(paths, ["/control/stats", "/control/querylog?limit=100", "/control/querylog/config"])
 
 
 if __name__ == "__main__":
