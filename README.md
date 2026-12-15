@@ -15,6 +15,10 @@ The frontend proxies API requests to `127.0.0.1:8765`. Both processes must be ru
 
 The SQLite database is `kira.sqlite3`. Export and restore JSON backups in the dashboard. Existing v0.1 domain rules are migrated to the current schema when the API starts.
 
+## Device inventory
+
+The **Devices** section stores manually entered device name, type, optional IP/MAC identifiers, notes, and a free-form household profile. IP and MAC values are validated and unique when provided. Device records are included in `kira-config-v3` JSON backups; older rules-only backups are still accepted and restore with an empty device inventory. This is a local inventory only: it does not scan the LAN, integrate with router leases, or apply profile-specific policies.
+
 ## Tests and CI
 
 Run the backend unit tests with `py -m unittest discover -s tests -v`. GitHub Actions runs these tests and a clean React/TypeScript production build on pushes and pull requests.
@@ -43,4 +47,4 @@ The deployment workflow does not create a cloud VM. It expects an existing Debia
 
 ## Current limits
 
-Schedules are evaluated for AdGuard Home only when `KIRA_ADGUARD_AUTO_SYNC=1` and KIRA is running. AdGuard sync requires an existing, reachable AdGuard Home installation and is not configured by default. Sync updates DNS filtering rules at AdGuard Home, but does not direct any clients to that resolver. No router integration, cloud server, nftables rules, or WireGuard tunnel is configured, and no traffic is routed through KIRA. Keep this development server local; do not port-forward it or expose it publicly.
+Schedules are evaluated for AdGuard Home only when `KIRA_ADGUARD_AUTO_SYNC=1` and KIRA is running. AdGuard sync requires an existing, reachable AdGuard Home installation and is not configured by default. Sync updates DNS filtering rules at AdGuard Home, but does not direct any clients to that resolver. Device profiles are inventory labels only. No router integration, cloud server, nftables rules, or WireGuard tunnel is configured, and no traffic is routed through KIRA. Keep this development server local; do not port-forward it or expose it publicly.

@@ -109,6 +109,19 @@ def adguard_scheduler():
 def connect():
     db = sqlite3.connect(DB)
     db.row_factory = sqlite3.Row
+    db.execute("""CREATE TABLE IF NOT EXISTS devices (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        address TEXT NOT NULL DEFAULT '',
+        mac TEXT NOT NULL DEFAULT '',
+        device_type TEXT NOT NULL DEFAULT 'other',
+        profile TEXT NOT NULL DEFAULT 'Home',
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS devices_address_unique ON devices(address) WHERE address != ''")
+    db.execute("CREATE UNIQUE INDEX IF NOT EXISTS devices_mac_unique ON devices(mac) WHERE mac != ''")
     cols = {r[1] for r in db.execute("PRAGMA table_info(rules)")}
     if cols and "rule_type" not in cols:
         # Preserve rules created by the v0.1 dashboard during the schema upgrade.
@@ -181,6 +194,30 @@ def normalize_rule(item):
         raise ValueError("Choose two different valid times (24-hour format)")
     return (kind, target, action, note, int(enabled), ",".join(d for d in DAYS if d in days), start, end)
 
+def normalize_device(item):
+    if not isinstance(item, dict):
+        raise ValueError("Each device must be a JSON object")
+    name = str(item.get("name", "")).strip()
+    if not name or len(name) > 80:
+        raise ValueError("Device name is required and must be 80 characters or fewer")
+    address = str(item.get("address", "")).strip()
+    if address:
+        try:
+            address = str(ip_address(address))
+        except ValueError as error:
+            raise ValueError("Enter a valid IPv4 or IPv6 address") from error
+    mac = str(item.get("mac", "")).strip().lower().replace("-", ":")
+    if mac and not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac):
+        raise ValueError("Enter a MAC address in the format 00:11:22:33:44:55")
+    device_type = item.get("device_type", "other")
+    if device_type not in ("phone", "computer", "console", "tv", "tablet", "iot", "other"):
+        raise ValueError("Choose a supported device type")
+    profile = str(item.get("profile", "Home")).strip()
+    if not profile or len(profile) > 60:
+        raise ValueError("Profile is required and must be 60 characters or fewer")
+    note = str(item.get("note", "")).strip()[:240]
+    return (name, address, mac, device_type, profile, note)
+
 def public_rule(row):
     data = dict(row)
     data["schedule_enabled"] = bool(data["schedule_enabled"])
@@ -225,6 +262,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path == "/api/devices":
+            with database() as db:
+                rows = [dict(row) for row in db.execute("SELECT * FROM devices ORDER BY profile,name COLLATE NOCASE")]
+            return self.send_json({"devices": rows})
         if path == "/api/adguard/status":
             return self.send_json({"configured": adguard_config() is not None, "automatic_sync": os.environ.get("KIRA_ADGUARD_AUTO_SYNC", "").strip().lower() in ("1", "true", "yes")})
         if path == "/api/rules":
@@ -246,7 +287,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/backup":
             with database() as db:
                 rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
-            data = json.dumps({"format": "kira-rules-v2", "rules": rows}, indent=2).encode()
+                devices = [dict(r) for r in db.execute("SELECT name,address,mac,device_type,profile,note FROM devices ORDER BY profile,name COLLATE NOCASE")]
+            data = json.dumps({"format": "kira-config-v3", "rules": rows, "devices": devices}, indent=2).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Disposition", "attachment; filename=kira-rules-backup.json")
@@ -280,6 +322,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/devices":
+            try:
+                values = normalize_device(self.body())
+                with database() as db:
+                    cur = db.execute("INSERT INTO devices(name,address,mac,device_type,profile,note) VALUES(?,?,?,?,?,?)", values)
+                    row = dict(db.execute("SELECT * FROM devices WHERE id=?", (cur.lastrowid,)).fetchone())
+                return self.send_json(row, 201)
+            except sqlite3.IntegrityError:
+                return self.send_json({"error": "That IP address or MAC address is already assigned to another device"}, 409)
+            except (ValueError, TypeError) as error:
+                return self.send_json({"error": str(error)}, 400)
         if path == "/api/adguard/sync":
             origin = self.headers.get("Origin")
             allowed = {"http://127.0.0.1:8765", "http://localhost:8765", "http://127.0.0.1:5173", "http://localhost:5173"}
@@ -307,19 +360,45 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/restore":
             try:
                 data = self.body()
-                if data.get("format") not in ("kira-rules-v1", "kira-rules-v2") or not isinstance(data.get("rules"), list) or len(data["rules"]) > 5000:
+                if data.get("format") not in ("kira-rules-v1", "kira-rules-v2", "kira-config-v3") or not isinstance(data.get("rules"), list) or len(data["rules"]) > 5000:
                     raise ValueError("Unsupported backup format or too many rules")
                 clean = [normalize_rule(item) for item in data["rules"]]
+                raw_devices = data.get("devices", []) if data.get("format") == "kira-config-v3" else []
+                if not isinstance(raw_devices, list) or len(raw_devices) > 1000:
+                    raise ValueError("Invalid device list or too many devices")
+                clean_devices = [normalize_device(item) for item in raw_devices]
                 with database() as db:
                     db.execute("DELETE FROM rules")
                     db.executemany("""INSERT INTO rules(rule_type,target,action,note,schedule_enabled,schedule_days,start_time,end_time)
                         VALUES(?,?,?,?,?,?,?,?)""", clean)
-                return self.send_json({"restored": len(clean)})
+                    db.execute("DELETE FROM devices")
+                    db.executemany("INSERT INTO devices(name,address,mac,device_type,profile,note) VALUES(?,?,?,?,?,?)", clean_devices)
+                return self.send_json({"restored": len(clean), "devices_restored": len(clean_devices)})
             except (ValueError, TypeError, AttributeError, sqlite3.IntegrityError) as e:
                 return self.send_json({"error": str(e)}, 400)
         return self.send_json({"error": "Not found"}, 404)
 
+    def do_PUT(self):
+        match = re.fullmatch(r"/api/devices/(\d+)", urlparse(self.path).path)
+        if not match:
+            return self.send_json({"error": "Not found"}, 404)
+        try:
+            values = normalize_device(self.body())
+            with database() as db:
+                cur = db.execute("UPDATE devices SET name=?,address=?,mac=?,device_type=?,profile=?,note=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (*values, int(match.group(1))))
+                row = db.execute("SELECT * FROM devices WHERE id=?", (int(match.group(1)),)).fetchone() if cur.rowcount else None
+            return self.send_json(dict(row), 200) if row else self.send_json({"error": "Device not found"}, 404)
+        except sqlite3.IntegrityError:
+            return self.send_json({"error": "That IP address or MAC address is already assigned to another device"}, 409)
+        except (ValueError, TypeError) as error:
+            return self.send_json({"error": str(error)}, 400)
+
     def do_DELETE(self):
+        device_match = re.fullmatch(r"/api/devices/(\d+)", urlparse(self.path).path)
+        if device_match:
+            with database() as db:
+                cur = db.execute("DELETE FROM devices WHERE id=?", (int(device_match.group(1)),))
+            return self.send_json({"deleted": cur.rowcount == 1}, 200 if cur.rowcount else 404)
         match = re.fullmatch(r"/api/rules/(\d+)", urlparse(self.path).path)
         if not match:
             return self.send_json({"error": "Not found"}, 404)
