@@ -67,9 +67,23 @@ class RuleValidationTests(unittest.TestCase):
                 server.normalize_device({"name":"Device", **changes})
 
     def test_profile_policy_validation_requires_boolean_flags(self):
-        self.assertEqual(server.normalize_profile({"name":"Kids", "parental_filtering":True}), ("Kids", 1, 0, 0))
+        self.assertEqual(server.normalize_profile({"name":"Kids", "parental_filtering":True, "blocked_services":["youtube"]}), ("Kids", 1, 0, 0, '["youtube"]'))
         with self.assertRaises(ValueError):
             server.normalize_profile({"name":"Kids", "safe_search":"yes"})
+        with self.assertRaises(ValueError):
+            server.normalize_profile({"name":"Kids", "blocked_services":["youtube", "youtube"]})
+
+    def test_adguard_profile_services_override_global_only_when_selected(self):
+        profile = {"name":"Kids","parental_filtering":0,"safe_search":0,"safe_browsing":0,"blocked_services":"[\"youtube\",\"tiktok\"]"}
+        settings = server.adguard_client_profile(profile)
+        self.assertFalse(settings["use_global_blocked_services"])
+        self.assertEqual(settings["blocked_services"], ["youtube", "tiktok"])
+        profile["blocked_services"] = "[]"
+        self.assertTrue(server.adguard_client_profile(profile)["use_global_blocked_services"])
+
+    def test_normalizes_adguard_service_catalog_and_groups(self):
+        result = server.normalize_blocked_service_catalog({"blocked_services":[{"id":"youtube","name":"YouTube","group_id":"video","rules":[]},{"id":"youtube","name":"Duplicate"}],"groups":[{"id":"video","name":"Video platforms"}]})
+        self.assertEqual(result, [{"id":"youtube","name":"YouTube","group_id":"video","group_name":"Video platforms"}])
 
     def test_adguard_profile_client_creation_and_safe_owned_update(self):
         device = {"id":9,"name":"Tablet","address":"192.168.1.9","mac":"aa:bb:cc:dd:ee:ff","profile":"Kids"}
@@ -244,10 +258,10 @@ class DeviceApiTests(unittest.TestCase):
         self.assertEqual(self.request(f"/api/devices/{device_id}", "DELETE")[1]["deleted"], True)
         self.assertEqual(self.request(f"/api/devices/{device_id}", "DELETE")[0], 404)
 
-    def test_v4_backup_round_trips_devices_and_profiles_and_old_backup_clears_them(self):
+    def test_v5_backup_round_trips_devices_profiles_and_services(self):
         self.request("/api/devices", "POST", {"name":"Living room TV", "device_type":"tv", "profile":"Home"})
         backup = self.request("/backup")[1]
-        self.assertEqual(backup["format"], "kira-config-v4")
+        self.assertEqual(backup["format"], "kira-config-v5")
         self.assertEqual(backup["devices"][0]["name"], "Living room TV")
         self.assertEqual(self.request("/api/restore", "POST", backup)[1]["devices_restored"], 1)
         self.assertEqual(self.request("/api/profiles")[1]["profiles"][0]["name"], "Home")
@@ -256,12 +270,14 @@ class DeviceApiTests(unittest.TestCase):
         self.assertEqual(self.request("/api/devices")[1]["devices"], [])
 
     def test_profile_api_manages_settings_and_protects_assigned_profiles(self):
-        status, profile = self.request("/api/profiles", "POST", {"name":"Kids", "parental_filtering":True})
+        status, profile = self.request("/api/profiles", "POST", {"name":"Kids", "parental_filtering":True, "blocked_services":["youtube"]})
         self.assertEqual(status, 201)
         self.assertTrue(profile["parental_filtering"])
+        self.assertEqual(profile["blocked_services"], ["youtube"])
         self.request("/api/devices", "POST", {"name":"Phone", "device_type":"phone", "profile":"Kids"})
-        update = self.request("/api/profiles/Kids", "PUT", {"safe_search":True, "safe_browsing":True})
+        update = self.request("/api/profiles/Kids", "PUT", {"safe_search":True, "safe_browsing":True, "blocked_services":["youtube", "tiktok"]})
         self.assertTrue(update[1]["safe_search"])
+        self.assertEqual(update[1]["blocked_services"], ["tiktok", "youtube"])
         self.assertEqual(self.request("/api/profiles/Kids", "DELETE")[0], 409)
         self.assertEqual(self.request("/api/profiles/Home", "DELETE")[0], 400)
 
