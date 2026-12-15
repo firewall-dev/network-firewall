@@ -6,10 +6,13 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, time
+from urllib.parse import quote
 
 DEFAULT_CONFIG = Path("/etc/kira/gateway.json")
 DNSMASQ_CONFIG = Path("/etc/kira/dnsmasq.conf")
@@ -48,6 +51,12 @@ def load_config(path):
     if not isinstance(dns_values, list) or not 1 <= len(dns_values) <= 4:
         raise ValueError("dns_servers must contain between one and four IPv4 addresses")
     dns_servers = [_ipv4(value, "dns_servers entry") for value in dns_values]
+    database_value = data.get("database_path", "/opt/kira/kira.sqlite3")
+    if not isinstance(database_value, str):
+        raise ValueError("database_path must be an absolute path")
+    database_path = Path(database_value)
+    if not database_path.is_absolute() and not database_value.startswith("/"):
+        raise ValueError("database_path must be an absolute path")
     return {
         "wan_interface": wan,
         "lan_interface": lan,
@@ -56,6 +65,7 @@ def load_config(path):
         "dhcp_start": first,
         "dhcp_end": last,
         "dns_servers": dns_servers,
+        "database_path": database_path,
     }
 
 
@@ -73,17 +83,87 @@ def nft_quote(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def render_rules(config, existing_tables=()):
+def active_ip_policies(database_path, now=None):
+    policies = {"allow": [], "block": []}
+    if not database_path.is_file():
+        return policies
+    try:
+        with sqlite3.connect(f"file:{quote(database_path.as_posix(), safe='/')}?mode=ro", uri=True) as db:
+            rows = db.execute("SELECT target,action,schedule_enabled,schedule_days,start_time,end_time FROM rules WHERE rule_type='ip'").fetchall()
+    except sqlite3.OperationalError as error:
+        if "no such table: rules" in str(error):
+            return policies
+        raise
+    now = now or datetime.now()
+    current = now.time()
+    today = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[now.weekday()]
+    previous = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[(now.weekday() - 1) % 7]
+    for target, action, enabled, days, start, end in rows:
+        if enabled:
+            days = set(days.split(",")) if days else set()
+            start_time = time.fromisoformat(start)
+            end_time = time.fromisoformat(end)
+            if start_time < end_time:
+                active = today in days and start_time <= current < end_time
+            elif current >= start_time:
+                active = today in days
+            else:
+                active = current < end_time and previous in days
+            if not active:
+                continue
+        network = ipaddress.ip_network(target, strict=False)
+        if network.version == 4:
+            policies[action].append(network)
+    for action in policies:
+        policies[action] = list(ipaddress.collapse_addresses(policies[action]))
+    return policies
+
+
+def device_reservations(database_path, lan_network, lan_address):
+    if not database_path.is_file():
+        return []
+    try:
+        with sqlite3.connect(f"file:{quote(database_path.as_posix(), safe='/')}?mode=ro", uri=True) as db:
+            rows = db.execute("SELECT address,mac FROM devices WHERE address != '' AND mac != ''").fetchall()
+    except sqlite3.OperationalError as error:
+        if "no such table: devices" in str(error):
+            return []
+        raise
+    reservations = []
+    seen = set()
+    for address, mac in rows:
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        mac = mac.lower().replace("-", ":")
+        if (ip.version != 4 or ip not in lan_network or ip in (lan_network.network_address, lan_network.broadcast_address)
+                or ip == lan_address or not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac)):
+            continue
+        if mac in seen:
+            continue
+        seen.add(mac)
+        reservations.append((mac, ip))
+    return sorted(reservations, key=lambda item: (int(item[1]), item[0]))
+
+
+def render_rules(config, existing_tables=(), policies=None):
     wan = nft_quote(config["wan_interface"])
     lan = nft_quote(config["lan_interface"])
     cidr = config["lan_network"]
+    policies = policies or {"allow": [], "block": []}
     lines = []
     if "inet" in existing_tables:
         lines.append("delete table inet kira")
     if "nat" in existing_tables:
         lines.append("delete table ip kira_nat")
+    lines.append("table inet kira {")
+    for action, name in (("allow", "allowed_destinations"), ("block", "blocked_destinations")):
+        lines.extend((f"  set {name} {{", "    type ipv4_addr", "    flags interval"))
+        if policies[action]:
+            lines.append("    elements = { " + ", ".join(str(value) for value in policies[action]) + " }")
+        lines.extend(("  }",))
     lines.extend((
-        "table inet kira {",
         "  chain input {",
         "    type filter hook input priority filter; policy drop;",
         '    iifname "lo" accept',
@@ -93,6 +173,8 @@ def render_rules(config, existing_tables=()):
         "  }",
         "  chain forward {",
         "    type filter hook forward priority filter; policy drop;",
+        f"    iifname {lan} oifname {wan} ip saddr {cidr} ip daddr @allowed_destinations accept",
+        f"    iifname {lan} oifname {wan} ip saddr {cidr} ip daddr @blocked_destinations drop",
         "    ct state established,related accept",
         f"    iifname {lan} oifname {wan} ip saddr {cidr} accept",
         "  }",
@@ -108,9 +190,18 @@ def render_rules(config, existing_tables=()):
     return "\n".join(lines)
 
 
-def render_dhcp(config):
+def render_policy_sync(policies):
+    lines = ["flush set inet kira allowed_destinations", "flush set inet kira blocked_destinations"]
+    for action, name in (("allow", "allowed_destinations"), ("block", "blocked_destinations")):
+        if policies[action]:
+            values = ", ".join(str(value) for value in policies[action])
+            lines.append(f"add element inet kira {name} {{ {values} }}")
+    return "\n".join(lines) + "\n"
+
+
+def render_dhcp(config, reservations=()):
     network = config["lan_network"]
-    return "\n".join((
+    lines = [
         f"interface={config['lan_interface']}",
         "bind-interfaces",
         "port=0",
@@ -119,8 +210,9 @@ def render_dhcp(config):
         f"dhcp-option=option:router,{config['lan_address']}",
         "dhcp-option=option:dns-server," + ",".join(str(address) for address in config["dns_servers"]),
         "dhcp-leasefile=/var/lib/misc/kira-dnsmasq.leases",
-        "",
-    ))
+    ]
+    lines.extend(f"dhcp-host={mac},{address}" for mac, address in reservations)
+    return "\n".join(lines) + "\n"
 
 
 def command(args, input_text=None):
@@ -136,11 +228,17 @@ def require_root_linux():
 
 def atomic_write(path, content, mode=0o644):
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if path.read_text(encoding="utf-8") == content:
+            return False
+    except FileNotFoundError:
+        pass
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as target:
         target.write(content)
         temp_path = Path(target.name)
     os.chmod(temp_path, mode)
     os.replace(temp_path, path)
+    return True
 
 
 def apply_config(config, config_path=DEFAULT_CONFIG):
@@ -157,7 +255,8 @@ def apply_config(config, config_path=DEFAULT_CONFIG):
     if not any(re.search(rf"(?:^|\s)dev\s+{re.escape(config['wan_interface'])}(?:\s|$)", route) for route in routes):
         raise RuntimeError(f"No IPv4 default route uses WAN interface {config['wan_interface']}; configure WAN connectivity first")
 
-    dhcp_config = render_dhcp(config)
+    reservations = device_reservations(config["database_path"], config["lan_network"], config["lan_address"])
+    dhcp_config = render_dhcp(config, reservations)
     atomic_write(DNSMASQ_CONFIG, dhcp_config, 0o640)
     command([dnsmasq, "--test", f"--conf-file={DNSMASQ_CONFIG}"])
     table_state = {}
@@ -167,12 +266,31 @@ def apply_config(config, config_path=DEFAULT_CONFIG):
             table_state[key] = True
         elif "Operation not permitted" in check.stderr:
             raise RuntimeError(check.stderr.strip())
-    rules = render_rules(config, table_state)
+    policies = active_ip_policies(config["database_path"])
+    rules = render_rules(config, table_state, policies)
     command([nft, "-c", "-f", "-"], rules)
     command([ip, "address", "replace", f"{config['lan_address']}/{config['lan_network'].prefixlen}", "dev", config["lan_interface"]])
     command([ip, "link", "set", "dev", config["lan_interface"], "up"])
     command([nft, "-f", "-"], rules)
     command([sysctl, "-w", "net.ipv4.ip_forward=1"])
+
+
+def sync_policy(config):
+    require_root_linux()
+    nft = shutil.which("nft")
+    if not nft:
+        raise RuntimeError("Install nftables before syncing IP rules")
+    policies = active_ip_policies(config["database_path"])
+    script = render_policy_sync(policies)
+    command([nft, "-c", "-f", "-"], script)
+    command([nft, "-f", "-"], script)
+    reservations = device_reservations(config["database_path"], config["lan_network"], config["lan_address"])
+    dhcp_config = render_dhcp(config, reservations)
+    if atomic_write(DNSMASQ_CONFIG, dhcp_config, 0o640):
+        active = subprocess.run(["systemctl", "is-active", "--quiet", "kira-dhcp.service"], capture_output=True)
+        if active.returncode == 0:
+            command(["systemctl", "restart", "kira-dhcp.service"])
+    return policies
 
 
 def stop_gateway(config):
@@ -212,10 +330,13 @@ def gateway_status(config):
         ),
         "ipv4_forwarding": forwarding.stdout.strip() == "1",
     }
+    policies = active_ip_policies(config["database_path"])
+    result["active_ip_allow_rules"] = len(policies["allow"])
+    result["active_ip_block_rules"] = len(policies["block"])
     for family, name, key in (("inet", "kira", "filter_table"), ("ip", "kira_nat", "nat_table")):
         table = subprocess.run([nft, "list", "table", family, name], text=True, capture_output=True)
         result[key] = table.returncode == 0
-    for service in ("kira-gateway.service", "kira-dhcp.service"):
+    for service in ("kira-gateway.service", "kira-dhcp.service", "kira-policy-sync.timer"):
         active = subprocess.run([systemctl, "is-active", service], text=True, capture_output=True)
         result[service.removesuffix(".service")] = active.stdout.strip() or "inactive"
     print(json.dumps(result, indent=2))
@@ -223,19 +344,23 @@ def gateway_status(config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "apply", "status", "stop"))
+    parser.add_argument("action", choices=("plan", "apply", "sync", "status", "stop"))
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     options = parser.parse_args()
     try:
         config = load_config(options.config)
         if options.action == "plan":
             print("# nftables rules")
-            print(render_rules(config), end="")
+            print(render_rules(config, policies=active_ip_policies(config["database_path"])), end="")
             print("\n# dnsmasq DHCP configuration")
             print(render_dhcp(config), end="")
             return 0
         if options.action == "status":
             gateway_status(config)
+            return 0
+        if options.action == "sync":
+            policies = sync_policy(config)
+            print(f"Synced {len(policies['allow'])} active allow and {len(policies['block'])} active block IP networks.")
             return 0
         if options.action == "stop":
             stop_gateway(config)

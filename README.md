@@ -1,6 +1,6 @@
 # KIRA Network Firewall
 
-KIRA is a local dashboard for network rules, household device records, and optional AdGuard Home integration. The dashboard and Python API bind to `127.0.0.1`; they do not change router settings or route traffic.
+KIRA is a local dashboard for network rules, household device records, and optional AdGuard Home integration. The dashboard and Python API bind to `127.0.0.1`. A separate Linux gateway component can route traffic for clients connected behind it; it does not change router settings.
 
 ## Run locally on Windows
 
@@ -14,16 +14,16 @@ The Vite server forwards API requests to `127.0.0.1:8765`. For a production fron
 
 ## What is in the dashboard
 
-- **Network rules:** save domain and IP rules with optional day and time schedules. These are local configuration until synced to a supported service.
-- **Device inventory:** keep device names, types, IP/MAC identifiers, notes, and household profiles in SQLite. KIRA does not scan the Wi-Fi network or read router leases.
-- **DNS policy profiles:** set parental filtering, Safe Search, safe browsing, and service blocking for each household profile. The service picker reads AdGuard Home's available service catalog; choosing services overrides its global blocked-service setting for that client. An empty selection inherits the global setting. Changes are saved locally until you manually sync profiles. A device needs a usable IP or MAC identifier.
+- **Network rules:** save domain and IP rules with optional day and time schedules. The Linux gateway syncs IPv4 destination rules from SQLite; AdGuard Home handles domain rules.
+- **Device inventory:** keep device names, types, IP/MAC identifiers, notes, and household profiles in SQLite. KIRA does not scan Wi-Fi or read the Ooredoo router's leases. The Linux gateway can reserve addresses for devices with an IP and MAC recorded inside its LAN subnet.
+- **DNS policy profiles:** set parental filtering, Safe Search, safe browsing, and service blocking for each household profile. The service picker reads AdGuard Home's available service catalog; choosing services overrides its global blocked-service setting for that client. An empty selection inherits the global setting. Changes are saved locally until you manually sync profiles. For clients behind the Linux gateway, record both a LAN IP and MAC address to keep their DHCP address stable for per-device DNS policies.
 - **AdGuard Home rule sync:** sync domain rules while preserving user rules outside KIRA's managed marker section. Scheduled rules are evaluated using the server's local time when automatic sync is enabled. IP rules are not DNS rules and are not sent.
 - **Monitoring:** read AdGuard Home query totals, top clients/domains, and the latest 100 DNS log entries. The page refreshes every 30 seconds and never changes AdGuard settings. Query logging and statistics must be enabled in AdGuard Home for those sections to have data.
 - **Backups:** download or restore rules, device records, and profile settings as JSON. Older rules-only and v3 backups are accepted. AdGuard client links are kept locally and are not included in backups.
 
 ## Linux gateway
 
-`deploy/gateway/` contains a Linux IPv4 router for a dedicated computer with two network interfaces. It assigns an address to the downstream LAN interface, serves DHCP with dnsmasq, enables IPv4 forwarding, applies a default-deny nftables forward policy, and masquerades the LAN subnet out through the WAN interface. Return connections pass through conntrack. It manages only the `inet kira` and `ip kira_nat` nftables tables and never flushes the host's full ruleset.
+`deploy/gateway/` contains a Linux IPv4 router for a dedicated computer with two network interfaces. It assigns an address to the downstream LAN interface, serves DHCP with dnsmasq, enables IPv4 forwarding, applies a default-deny nftables forward policy, and masquerades the LAN subnet out through the WAN interface. Return connections pass through conntrack. It manages only the `inet kira` and `ip kira_nat` nftables tables and never flushes the host's full ruleset. Active IPv4 allow and block rules are loaded from KIRA's SQLite database; a systemd timer refreshes schedule state once a minute. Allow rules take precedence over block rules for matching destination networks. The rules apply to clients behind the gateway.
 
 On Debian or Ubuntu, identify the two network devices with `ip -br link` and check the host's WAN route with `ip -4 route`. Set up the WAN in the host's network manager so it gets an address and default route from the Ooredoo router. Install the gateway prerequisites and place the project at `/opt/kira`:
 
@@ -34,9 +34,11 @@ sudo install -d -m 0750 /etc/kira
 sudo cp /opt/kira/deploy/gateway/gateway.example.json /etc/kira/gateway.json
 sudo cp /opt/kira/deploy/gateway/kira-gateway.service /etc/systemd/system/
 sudo cp /opt/kira/deploy/gateway/kira-dhcp.service /etc/systemd/system/
+sudo cp /opt/kira/deploy/gateway/kira-policy-sync.service /etc/systemd/system/
+sudo cp /opt/kira/deploy/gateway/kira-policy-sync.timer /etc/systemd/system/
 ```
 
-Edit `/etc/kira/gateway.json` for the actual interface names, LAN subnet/address, DHCP lease range, and DNS addresses. The WAN interface must already have upstream connectivity and the host's IPv4 default route must use it. Keep the LAN interface out of any other DHCP service. Then preview the generated config and start KIRA:
+Edit `/etc/kira/gateway.json` for the actual interface names, LAN subnet/address, DHCP lease range, DNS addresses, and `database_path`. Set `database_path` to the same SQLite file used by the KIRA dashboard. The WAN interface must already have upstream connectivity and the host's IPv4 default route must use it. Keep the LAN interface out of any other DHCP service. Then preview the generated config and start KIRA:
 
 ```sh
 sudo python3 /opt/kira/deploy/gateway/kira-gateway.py plan --config /etc/kira/gateway.json
@@ -46,9 +48,9 @@ sudo systemctl status kira-gateway.service kira-dhcp.service
 sudo python3 /opt/kira/deploy/gateway/kira-gateway.py status --config /etc/kira/gateway.json
 ```
 
-The plan shows the nftables and DHCP settings. Starting the service sets the LAN address, checks dnsmasq's config, applies KIRA's firewall tables, enables forwarding, and starts DHCP. The status command reports the WAN default route, forwarding state, KIRA tables, and systemd service state. Clients receive the KIRA LAN address as their default gateway and the configured DNS servers. To use AdGuard Home on this Linux gateway, it must listen on the LAN address at port 53; set that address in `dns_servers`. Otherwise the example uses public DNS resolvers. Dashboard domain, IP, and schedule rules are not installed into nftables by this gateway component.
+The plan shows the nftables and DHCP settings. Starting the service sets the LAN address, checks dnsmasq's config, applies KIRA's firewall tables, enables forwarding, and starts DHCP. The policy timer then syncs active IP allow and block rules from the shared database every minute, using the host's local time for schedules. It also refreshes DHCP reservations when an inventory device has both a MAC address and a fixed IP inside the configured LAN subnet. The status command reports the WAN default route, forwarding state, KIRA tables, active IP rule counts, and systemd service state. Clients receive the KIRA LAN address as their default gateway and the configured DNS servers. To use AdGuard Home on this Linux gateway, it must listen on the LAN address at port 53; set that address in `dns_servers`. Otherwise the example uses public DNS resolvers. Domain rules and profile-level DNS settings still require AdGuard Home and are not nftables rules.
 
-Use a dedicated gateway computer and verify interface names and upstream access before enabling it. The KIRA input chain uses a default-drop policy for traffic addressed to the host, while allowing LAN clients to reach host services. `sudo systemctl disable --now kira-gateway.service` stops DHCP, removes KIRA's firewall tables and LAN address, and disables IPv4 forwarding. Run `sudo systemctl restart kira-dhcp.service` after changing the DHCP or DNS settings in the config file.
+Use a dedicated gateway computer and verify interface names and upstream access before enabling it. The KIRA input chain uses a default-drop policy for traffic addressed to the host, while allowing LAN clients to reach host services. `sudo systemctl disable --now kira-gateway.service` stops DHCP and policy sync, removes KIRA's firewall tables and LAN address, and disables IPv4 forwarding. Run `sudo systemctl restart kira-dhcp.service` after changing the DHCP or DNS settings in the config file. Run `sudo systemctl restart kira-gateway.service` after changing gateway interfaces or the LAN subnet.
 
 For the Ooredoo topology, connect a LAN port on the router to KIRA's WAN interface. Connect KIRA's LAN interface to a switch or a separate access point configured as a bridge with its own DHCP server disabled. Clients on that downstream network receive KIRA as their gateway. Devices connected directly to the Ooredoo Wi-Fi bypass KIRA; they would need to move to the downstream access point, which requires access to the router or another Wi-Fi access point. This gateway is IPv4 only and does not assume WireGuard support.
 
@@ -92,4 +94,4 @@ The manual GitHub Actions deployment workflow expects an existing Debian host an
 
 ## Not implemented
 
-KIRA does not configure the Ooredoo ZLT X25 Pro, discover Wi-Fi clients, provide a WireGuard tunnel, or automatically redirect the existing home network through its gateway component. Domain, IP, and schedule entries in the dashboard do not create kernel firewall rules. AdGuard integrations only affect DNS requests that already reach the configured AdGuard Home server. The Linux gateway is configured separately from the dashboard; dashboard rules and per-profile settings are not yet translated into kernel firewall rules.
+KIRA does not configure the Ooredoo ZLT X25 Pro, discover Wi-Fi clients, provide a WireGuard tunnel, or automatically redirect the existing home network through its gateway component. Domain rules and profile DNS settings need AdGuard Home and only affect requests that reach that resolver. IP rules are applied to forwarded IPv4 traffic when the Linux gateway and its policy timer are installed and point to the dashboard's database. The gateway does not yet enforce per-device profile firewall policies.

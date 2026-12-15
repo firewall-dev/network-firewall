@@ -4,6 +4,7 @@ Wants=network-online.target
 After=network-online.target nftables.service
 Wants=kira-dhcp.service
 Before=kira-dhcp.service
+Wants=kira-policy-sync.timer
 
 [Service]
 Type=oneshot
