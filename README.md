@@ -53,6 +53,54 @@ The plan shows the nftables and DHCP settings. Starting the service sets the LAN
 
 Use a dedicated gateway computer and verify interface names and upstream access before enabling it. The KIRA input chain uses a default-drop policy for traffic addressed to the host, while allowing LAN clients to reach host services. `sudo systemctl disable --now kira-gateway.service` stops DHCP and policy sync, removes KIRA's firewall tables and LAN address, and disables IPv4 forwarding. Run `sudo systemctl restart kira-dhcp.service` after changing the DHCP or DNS settings in the config file. Run `sudo systemctl restart kira-gateway.service` after changing gateway interfaces or the LAN subnet.
 
+## OPNsense backend
+
+The same agent script can enforce KIRA IPv4 allow/block rules through OPNsense's REST API instead of hosting routing, DHCP, and nftables itself. OPNsense keeps ownership of routing, NAT, and DHCP; KIRA only manages firewall aliases and filter rules that it created. Select the backend with `"backend": "opnsense"` in the config file (existing configs without `backend` remain on `nftables`). See `deploy/gateway/opnsense.example.json`.
+
+KIRA's policy input is behind a `PolicySource` interface (`deploy/gateway/policy.py`). New implementations read a JSON file or an HTTP(S) JSON endpoint such as the Spring Boot API, and never read the dashboard SQLite database or import `server.py`. The payload is `{"rules": [...], "devices": [...]}`; each rule has `rule_type`, `target`, `action`, and optional `schedule_enabled`, `schedule_days`, `start_time`, and `end_time`. Schedules are evaluated by the agent using the agent host's local time. Legacy nftables installs without `policy_source` still use the old SQLite read adapter for compatibility.
+
+OPNsense-specific settings live under `opnsense`:
+
+- `url`: OPNsense base URL. HTTPS is required for remote hosts; plain HTTP is accepted only for localhost.
+- `api_key`, `api_secret`: credentials or references via `api_key_env` / `api_secret_env` or `api_key_file` / `api_secret_file`. If omitted, `KIRA_OPNSENSE_API_KEY` and `KIRA_OPNSENSE_API_SECRET` are read from the agent's environment. Credentials stay on the agent host and are not written to status or plan output.
+- `interface` and `source_network`: the OPNsense interface and IPv4 client network the KIRA rules apply to. `sequence` optionally positions the KIRA rules before broader allow rules (block first, then pass).
+- `verify_tls` defaults to `true`; use `ca_file` for a private CA or explicitly set `verify_tls` to `false` only for a self-signed lab firewall.
+- `state_path` defaults to `/var/lib/kira/opnsense-state.json`.
+
+The policy source can use a bearer token from the agent host (`bearer_token`, `bearer_token_env`, or `bearer_token_file`). Example:
+
+```json
+{
+  "backend": "opnsense",
+  "opnsense": {
+    "url": "https://192.168.50.1",
+    "api_key_env": "KIRA_OPNSENSE_API_KEY",
+    "api_secret_env": "KIRA_OPNSENSE_API_SECRET",
+    "interface": "lan",
+    "source_network": "192.168.50.0/24",
+    "sequence": 1,
+    "state_path": "/var/lib/kira/opnsense-state.json"
+  },
+  "policy_source": {
+    "type": "http",
+    "url": "http://127.0.0.1:8080/api/gateway/policy",
+    "bearer_token_env": "KIRA_POLICY_TOKEN"
+  }
+}
+```
+
+KIRA creates two aliases (`KIRA_ALLOW_V4`, `KIRA_BLOCK_V4`) and two filter rules marked with a random owner ID, and records their UUIDs in the agent-local state file. It only updates or deletes UUIDs from that state file and refuses to adopt or overwrite an existing OPNsense object with a colliding alias name. Keep the state file: if it is lost while KIRA objects still exist, the agent fails safely with an ownership conflict instead of touching them. `plan` prints the desired objects without contacting OPNsense or printing credentials; `sync` refreshes aliases/rules from the active policy snapshot; `status` checks the tracked objects; `stop` removes only KIRA-owned rules and aliases.
+
+The OPNsense backend is available with the same commands, for example:
+
+```sh
+sudo python3 /opt/kira/deploy/gateway/kira-gateway.py plan --config /etc/kira/gateway.json
+sudo python3 /opt/kira/deploy/gateway/kira-gateway.py apply --config /etc/kira/gateway.json
+sudo python3 /opt/kira/deploy/gateway/kira-gateway.py sync --config /etc/kira/gateway.json
+```
+
+For a systemd install on the agent host, `deploy/gateway/kira-opnsense.service`, `kira-opnsense-sync.service`, and `kira-opnsense-sync.timer` mirror the Linux gateway units without starting dnsmasq or requiring nftables on the agent host.
+
 For the Ooredoo topology, connect a LAN port on the router to KIRA's WAN interface. Connect KIRA's LAN interface to a switch or a separate access point configured as a bridge with its own DHCP server disabled. Clients on that downstream network receive KIRA as their gateway. Devices connected directly to the Ooredoo Wi-Fi bypass KIRA; they would need to move to the downstream access point, which requires access to the router or another Wi-Fi access point. This gateway is IPv4 only and does not assume WireGuard support.
 
 ## AdGuard Home connection

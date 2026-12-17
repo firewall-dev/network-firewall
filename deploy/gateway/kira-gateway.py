@@ -15,11 +15,32 @@ import uuid
 from datetime import datetime, time
 from urllib.parse import quote
 
+GATEWAY_DIR = Path(__file__).resolve().parent
+if str(GATEWAY_DIR) not in sys.path:
+    sys.path.insert(0, str(GATEWAY_DIR))
+
+from opnsense import (
+    OPNsenseBackend,
+    OPNsenseClient,
+    StateStore,
+    desired_aliases,
+    desired_rules,
+)
+from policy import (
+    active_policies_from_snapshot,
+    build_policy_source,
+    resolve_secret,
+    validate_api_url,
+    validate_policy_source_spec,
+)
+
 DEFAULT_CONFIG = Path("/etc/kira/gateway.json")
 DNSMASQ_CONFIG = Path("/etc/kira/dnsmasq.conf")
 STATUS_FILE = Path("/run/kira/gateway-status.json")
 SESSION_FILE = Path("/run/kira/gateway-session-id")
+OPNSENSE_STATE_FILE = Path("/var/lib/kira/opnsense-state.json")
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+OPNSENSE_INTERFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 
 
 def load_config(path):
@@ -27,6 +48,108 @@ def load_config(path):
         data = json.load(source)
     if not isinstance(data, dict):
         raise ValueError("Gateway configuration must be a JSON object")
+    backend = data.get("backend", "nftables")
+    if not isinstance(backend, str):
+        raise ValueError("backend must be nftables or opnsense")
+    backend = backend.strip().lower()
+    if backend == "opnsense":
+        config = _load_opnsense_config(data)
+        if "policy_source" not in data:
+            raise ValueError("OPNsense backend requires a policy_source; it does not read the dashboard SQLite database")
+        policy_source = validate_policy_source_spec(data["policy_source"])
+        if policy_source["type"] == "sqlite":
+            raise ValueError("OPNsense backend requires an http or json policy_source, not SQLite")
+        config["policy_source"] = policy_source
+    elif backend == "nftables":
+        config = _load_nftables_config(data)
+        if "policy_source" in data:
+            config["policy_source"] = validate_policy_source_spec(data["policy_source"])
+    else:
+        raise ValueError("backend must be nftables or opnsense")
+    status_value = data.get("status_path", str(STATUS_FILE))
+    if not isinstance(status_value, str) or not Path(status_value).is_absolute():
+        raise ValueError("status_path must be an absolute path")
+    config["backend"] = backend
+    config["status_path"] = Path(status_value)
+    return config
+
+
+def _validate_credential_reference(section, field):
+    present = [key for key in (field, f"{field}_env", f"{field}_file") if key in section]
+    if len(present) > 1:
+        raise ValueError(f"Configure only one of {field}, {field}_env, and {field}_file")
+    if field in section and not isinstance(section[field], str):
+        raise ValueError(f"opnsense.{field} must be a string")
+    if f"{field}_env" in section:
+        value = section[f"{field}_env"]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"opnsense.{field}_env must name an environment variable")
+    if f"{field}_file" in section:
+        value = section[f"{field}_file"]
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            raise ValueError(f"opnsense.{field}_file must be an absolute path")
+
+
+def _load_opnsense_config(data):
+    section = data.get("opnsense")
+    if not isinstance(section, dict):
+        raise ValueError("opnsense must be a JSON object")
+    url = validate_api_url(section.get("url"), "opnsense.url")
+    _validate_credential_reference(section, "api_key")
+    _validate_credential_reference(section, "api_secret")
+    verify_tls = section.get("verify_tls", True)
+    if not isinstance(verify_tls, bool):
+        raise ValueError("opnsense.verify_tls must be a boolean")
+    ca_file = section.get("ca_file")
+    if ca_file is not None and (not isinstance(ca_file, str) or not Path(ca_file).is_absolute()):
+        raise ValueError("opnsense.ca_file must be an absolute path")
+    interface = section.get("interface", "lan")
+    if not isinstance(interface, str) or not OPNSENSE_INTERFACE_RE.fullmatch(interface):
+        raise ValueError("opnsense.interface must be a valid OPNsense interface name")
+    source_value = section.get("source_network", section.get("source_cidr", "any"))
+    if source_value == "any":
+        source_network = "any"
+    else:
+        try:
+            network = ipaddress.ip_network(source_value, strict=False)
+        except (ValueError, TypeError) as error:
+            raise ValueError("opnsense.source_network must be 'any' or an IPv4 network") from error
+        if network.version != 4:
+            raise ValueError("opnsense.source_network must be an IPv4 network")
+        source_network = str(network)
+    timeout = section.get("timeout", 15)
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+        raise ValueError("opnsense.timeout must be a positive number")
+    sequence = section.get("sequence")
+    if sequence is not None and (isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1):
+        raise ValueError("opnsense.sequence must be a positive integer")
+    state_value = section.get("state_path", data.get("state_path", str(OPNSENSE_STATE_FILE)))
+    if not isinstance(state_value, str) or not Path(state_value).is_absolute():
+        raise ValueError("opnsense state_path must be an absolute path")
+    wan_interface = section.get("wan_interface", data.get("wan_interface", "OPNsense"))
+    if not isinstance(wan_interface, str) or not wan_interface.strip():
+        raise ValueError("opnsense.wan_interface must be a non-empty string")
+    normalized_section = dict(section)
+    normalized_section.update({
+        "url": url,
+        "verify_tls": verify_tls,
+        "ca_file": ca_file,
+        "interface": interface,
+        "source_network": source_network,
+        "timeout": float(timeout),
+        "sequence": sequence,
+    })
+    return {
+        "opnsense": normalized_section,
+        "interface": interface,
+        "source_network": source_network,
+        "sequence": sequence,
+        "wan_interface": wan_interface,
+        "state_path": Path(state_value),
+    }
+
+
+def _load_nftables_config(data):
     wan = data.get("wan_interface")
     lan = data.get("lan_interface")
     if not isinstance(wan, str) or not IFACE_RE.fullmatch(wan):
@@ -90,40 +213,24 @@ def nft_quote(value):
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def load_policy_source(config):
+    """Build the configured policy input behind the PolicySource interface."""
+    spec = config.get("policy_source")
+    if spec is not None:
+        return build_policy_source(spec)
+    return build_policy_source({"type": "sqlite", "path": str(config["database_path"])})
+
+
+def policy_snapshot(config):
+    snapshot = load_policy_source(config).fetch()
+    return snapshot, active_policies_from_snapshot(snapshot)
+
+
 def active_ip_policies(database_path, now=None):
-    policies = {"allow": [], "block": []}
-    if not database_path.is_file():
-        return policies
-    try:
-        with sqlite3.connect(f"file:{quote(database_path.as_posix(), safe='/')}?mode=ro", uri=True) as db:
-            rows = db.execute("SELECT target,action,schedule_enabled,schedule_days,start_time,end_time FROM rules WHERE rule_type='ip'").fetchall()
-    except sqlite3.OperationalError as error:
-        if "no such table: rules" in str(error):
-            return policies
-        raise
-    now = now or datetime.now()
-    current = now.time()
-    today = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[now.weekday()]
-    previous = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")[(now.weekday() - 1) % 7]
-    for target, action, enabled, days, start, end in rows:
-        if enabled:
-            days = set(days.split(",")) if days else set()
-            start_time = time.fromisoformat(start)
-            end_time = time.fromisoformat(end)
-            if start_time < end_time:
-                active = today in days and start_time <= current < end_time
-            elif current >= start_time:
-                active = today in days
-            else:
-                active = current < end_time and previous in days
-            if not active:
-                continue
-        network = ipaddress.ip_network(target, strict=False)
-        if network.version == 4:
-            policies[action].append(network)
-    for action in policies:
-        policies[action] = list(ipaddress.collapse_addresses(policies[action]))
-    return policies
+    """Backwards-compatible helper for legacy SQLite gateway configs."""
+    from sqlite_policy import SqlitePolicySource
+    snapshot = SqlitePolicySource(Path(database_path)).fetch()
+    return active_policies_from_snapshot(snapshot, now)
 
 
 def device_reservations(database_path, lan_network, lan_address):
@@ -174,6 +281,55 @@ def gateway_devices(database_path, lan_network, lan_address):
             continue
         devices.append({"id": int(device_id), "name": name, "address": str(ip), "mac": mac, "profile": profile})
     return sorted(devices, key=lambda device: device["id"])
+
+
+def device_reservations_from_snapshot(devices, lan_network, lan_address):
+    reservations = []
+    seen = set()
+    for device in devices:
+        address = device.get("address")
+        mac = device.get("mac")
+        if not isinstance(address, str) or not isinstance(mac, str) or not mac:
+            continue
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        mac = mac.lower().replace("-", ":")
+        if (ip.version != 4 or ip not in lan_network or ip in (lan_network.network_address, lan_network.broadcast_address)
+                or ip == lan_address or not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac)):
+            continue
+        if mac in seen:
+            continue
+        seen.add(mac)
+        reservations.append((mac, ip))
+    return sorted(reservations, key=lambda item: (int(item[1]), item[0]))
+
+
+def gateway_devices_from_snapshot(devices, lan_network, lan_address):
+    result = []
+    for device in devices:
+        address = device.get("address")
+        if not isinstance(address, str):
+            continue
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            continue
+        if ip.version != 4 or ip not in lan_network or ip in (lan_network.network_address, lan_network.broadcast_address) or ip == lan_address:
+            continue
+        try:
+            device_id = int(device.get("id"))
+        except (TypeError, ValueError):
+            continue
+        result.append({
+            "id": device_id,
+            "name": device.get("name", ""),
+            "address": str(ip),
+            "mac": device.get("mac", ""),
+            "profile": device.get("profile", ""),
+        })
+    return sorted(result, key=lambda device: device["id"])
 
 
 def render_device_sync(previous, devices, config):
@@ -312,7 +468,8 @@ def apply_config(config, config_path=DEFAULT_CONFIG):
     if not any(re.search(rf"(?:^|\s)dev\s+{re.escape(config['wan_interface'])}(?:\s|$)", route) for route in routes):
         raise RuntimeError(f"No IPv4 default route uses WAN interface {config['wan_interface']}; configure WAN connectivity first")
 
-    reservations = device_reservations(config["database_path"], config["lan_network"], config["lan_address"])
+    snapshot, policies = policy_snapshot(config)
+    reservations = device_reservations_from_snapshot(snapshot.devices, config["lan_network"], config["lan_address"])
     dhcp_config = render_dhcp(config, reservations)
     atomic_write(DNSMASQ_CONFIG, dhcp_config, 0o640)
     command([dnsmasq, "--test", f"--conf-file={DNSMASQ_CONFIG}"])
@@ -323,8 +480,7 @@ def apply_config(config, config_path=DEFAULT_CONFIG):
             table_state[key] = True
         elif "Operation not permitted" in check.stderr:
             raise RuntimeError(check.stderr.strip())
-    policies = active_ip_policies(config["database_path"])
-    devices = gateway_devices(config["database_path"], config["lan_network"], config["lan_address"])
+    devices = gateway_devices_from_snapshot(snapshot.devices, config["lan_network"], config["lan_address"])
     rules = render_rules(config, table_state, policies, devices)
     command([nft, "-c", "-f", "-"], rules)
     command([ip, "address", "replace", f"{config['lan_address']}/{config['lan_network'].prefixlen}", "dev", config["lan_interface"]])
@@ -340,13 +496,13 @@ def sync_policy(config):
     nft = shutil.which("nft")
     if not nft:
         raise RuntimeError("Install nftables before syncing IP rules")
-    policies = active_ip_policies(config["database_path"])
+    snapshot, policies = policy_snapshot(config)
     script = render_policy_sync(policies)
     command([nft, "-c", "-f", "-"], script)
     command([nft, "-f", "-"], script)
-    devices = gateway_devices(config["database_path"], config["lan_network"], config["lan_address"])
+    devices = gateway_devices_from_snapshot(snapshot.devices, config["lan_network"], config["lan_address"])
     try:
-        previous_status = json.loads(STATUS_FILE.read_text(encoding="utf-8"))
+        previous_status = json.loads(status_path_for(config).read_text(encoding="utf-8"))
         previous_devices = previous_status.get("devices", []) if isinstance(previous_status, dict) else []
     except (OSError, ValueError, json.JSONDecodeError):
         previous_devices = []
@@ -354,7 +510,7 @@ def sync_policy(config):
     if device_script:
         command([nft, "-c", "-f", "-"], device_script)
         command([nft, "-f", "-"], device_script)
-    reservations = device_reservations(config["database_path"], config["lan_network"], config["lan_address"])
+    reservations = device_reservations_from_snapshot(snapshot.devices, config["lan_network"], config["lan_address"])
     dhcp_config = render_dhcp(config, reservations)
     if atomic_write(DNSMASQ_CONFIG, dhcp_config, 0o640):
         active = subprocess.run(["systemctl", "is-active", "--quiet", "kira-dhcp.service"], capture_output=True)
@@ -415,13 +571,13 @@ def gateway_status(config):
         result["session_id"] = SESSION_FILE.read_text(encoding="utf-8").strip()
     except OSError:
         result["session_id"] = ""
-    policies = active_ip_policies(config["database_path"])
+    snapshot, policies = policy_snapshot(config)
     result["active_ip_allow_rules"] = len(policies["allow"])
     result["active_ip_block_rules"] = len(policies["block"])
     counters = all_counter_values(nft)
     result["forwarded"] = counters.get("lan_to_wan", {"packets": 0, "bytes": 0})
     result["blocked"] = counters.get("blocked_traffic", {"packets": 0, "bytes": 0})
-    devices = gateway_devices(config["database_path"], config["lan_network"], config["lan_address"])
+    devices = gateway_devices_from_snapshot(snapshot.devices, config["lan_network"], config["lan_address"])
     result["devices"] = [{
         **device,
         "upload": counters.get(f"device_{device['id']}_up", {"packets": 0, "bytes": 0}),
@@ -439,16 +595,109 @@ def gateway_status(config):
     return result
 
 
+def status_path_for(config):
+    return Path(config.get("status_path", STATUS_FILE))
+
+
+def write_status_value(config, status):
+    if "traffic_database_path" in config and config.get("backend", "nftables") == "nftables":
+        try:
+            from traffic_store import record_snapshot
+            record_snapshot(config["traffic_database_path"], status.get("session_id"), status["devices"])
+            status["traffic_history_available"] = True
+        except (OSError, ValueError, sqlite3.Error) as error:
+            status["traffic_history_available"] = False
+            status["traffic_history_error"] = str(error)[:240]
+    return atomic_write(status_path_for(config), json.dumps(status, indent=2) + "\n", 0o644)
+
+
 def write_status(config):
     status = gateway_status(config)
-    try:
-        from traffic_store import record_snapshot
-        record_snapshot(config["traffic_database_path"], status.get("session_id"), status["devices"])
-        status["traffic_history_available"] = True
-    except (OSError, ValueError, sqlite3.Error) as error:
-        status["traffic_history_available"] = False
-        status["traffic_history_error"] = str(error)[:240]
-    return atomic_write(STATUS_FILE, json.dumps(status, indent=2) + "\n", 0o644)
+    return write_status_value(config, status)
+
+
+def build_opnsense_backend(config):
+    section = config["opnsense"]
+    api_key = resolve_secret(section, "api_key", "KIRA_OPNSENSE_API_KEY")
+    api_secret = resolve_secret(section, "api_secret", "KIRA_OPNSENSE_API_SECRET")
+    client = OPNsenseClient(
+        section["url"],
+        api_key,
+        api_secret,
+        timeout=section["timeout"],
+        verify_tls=section["verify_tls"],
+        ca_file=section.get("ca_file"),
+    )
+    state_store = StateStore(config["state_path"], section["url"])
+    options = {
+        "interface": config["interface"],
+        "source_network": config["source_network"],
+        "sequence": config.get("sequence"),
+        "wan_interface": config.get("wan_interface"),
+    }
+    return OPNsenseBackend(client, state_store, options)
+
+
+def opnsense_apply(config, action="apply"):
+    snapshot, policies = policy_snapshot(config)
+    backend = build_opnsense_backend(config)
+    result = backend.sync(policies)
+    status = backend.status_after_sync(policies, result)
+    write_status_value(config, status)
+    return policies, result
+
+
+def opnsense_status(config):
+    snapshot, policies = policy_snapshot(config)
+    return build_opnsense_backend(config).status(policies)
+
+
+def opnsense_stop(config):
+    backend = build_opnsense_backend(config)
+    result = backend.stop()
+    status = {
+        "backend": "opnsense",
+        "available": True,
+        "active": False,
+        "filter_table": False,
+        "nat_table": True,
+        "wan_interface": config.get("wan_interface") or "OPNsense",
+        "lan_interface": config["interface"],
+        "lan_address": config["source_network"],
+        "active_ip_allow_rules": 0,
+        "active_ip_block_rules": 0,
+        "forwarded": {"packets": 0, "bytes": 0},
+        "blocked": {"packets": 0, "bytes": 0},
+        "devices": [],
+        "managed_aliases": {},
+        "managed_rules": {},
+        "last_updated": datetime.now().astimezone().isoformat(),
+    }
+    write_status_value(config, status)
+    return result
+
+
+def opnsense_plan(config):
+    snapshot, policies = policy_snapshot(config)
+    section = config["opnsense"]
+    store = StateStore(config["state_path"], section["url"])
+    state = store.load()
+    owner_id = state["owner_id"] if state else "assigned-on-apply"
+    return {
+        "backend": "opnsense",
+        "url": section["url"],
+        "interface": config["interface"],
+        "source_network": config["source_network"],
+        "state_path": str(config["state_path"]),
+        "aliases": desired_aliases(owner_id, policies),
+        "rules": desired_rules(owner_id, {
+            "interface": config["interface"],
+            "source_network": config["source_network"],
+            "sequence": config.get("sequence"),
+        }),
+        "active_ip_allow_networks": len(policies["allow"]),
+        "active_ip_block_networks": len(policies["block"]),
+    }
 
 
 def main():
@@ -458,9 +707,28 @@ def main():
     options = parser.parse_args()
     try:
         config = load_config(options.config)
+        if config.get("backend") == "opnsense":
+            if options.action == "plan":
+                print(json.dumps(opnsense_plan(config), indent=2))
+                return 0
+            if options.action == "status":
+                print(json.dumps(opnsense_status(config), indent=2))
+                return 0
+            if options.action == "sync":
+                policies, _ = opnsense_apply(config, "sync")
+                print(f"Synced {len(policies['allow'])} active allow and {len(policies['block'])} active block IP networks to OPNsense.")
+                return 0
+            if options.action == "stop":
+                opnsense_stop(config)
+                print("KIRA OPNsense firewall rules and aliases stopped and removed.")
+                return 0
+            opnsense_apply(config, "apply")
+            print("KIRA OPNsense backend applied: managed aliases and firewall rules are active.")
+            return 0
         if options.action == "plan":
+            _, policies = policy_snapshot(config)
             print("# nftables rules")
-            print(render_rules(config, policies=active_ip_policies(config["database_path"])), end="")
+            print(render_rules(config, policies=policies), end="")
             print("\n# dnsmasq DHCP configuration")
             print(render_dhcp(config), end="")
             return 0
