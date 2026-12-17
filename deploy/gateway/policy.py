@@ -159,6 +159,45 @@ def active_policies_from_snapshot(snapshot, now=None):
     return policies
 
 
+def coerce_policy_rule(item):
+    """Accept PolicyRule, normalized rule dict, or server.normalize_rule tuple."""
+    if isinstance(item, PolicyRule):
+        return item
+    if isinstance(item, dict):
+        return normalize_rule(item)
+    if isinstance(item, (tuple, list)):
+        if len(item) == 8:
+            rule_type, target, action, _note, enabled, days, start, end = item
+        elif len(item) == 7:
+            rule_type, target, action, enabled, days, start, end = item
+        elif len(item) == 6:
+            target, action, enabled, days, start, end = item
+            rule_type = "ip"
+        else:
+            raise ValueError("Normalized policy rule tuples must have 6, 7, or 8 fields")
+        return normalize_rule({
+            "rule_type": rule_type,
+            "target": target,
+            "action": action,
+            "schedule_enabled": enabled,
+            "schedule_days": days if days is not None else "",
+            "start_time": start or "",
+            "end_time": end or "",
+        })
+    raise ValueError("Each policy rule must be a PolicyRule, object, or tuple")
+
+
+def active_policies_from_rules(rules, now=None):
+    """Evaluate a list of normalized rules and a timestamp into a policy set."""
+    if isinstance(rules, PolicySnapshot):
+        normalized = rules.rules
+    elif isinstance(rules, dict) and "rules" in rules:
+        normalized = snapshot_from_payload(rules).rules
+    else:
+        normalized = tuple(coerce_policy_rule(rule) for rule in (rules or ()))
+    return active_policies_from_snapshot(PolicySnapshot(rules=normalized), now)
+
+
 def validate_api_url(value, label="url", allow_http_loopback=True):
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be an absolute URL")

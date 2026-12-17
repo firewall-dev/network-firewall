@@ -3,22 +3,33 @@
 import argparse
 import ipaddress
 import json
-import os
 from pathlib import Path
 import re
 import sqlite3
-import shutil
 import subprocess
 import sys
-import tempfile
-import uuid
-from datetime import datetime, time
+from datetime import datetime
 from urllib.parse import quote
 
 GATEWAY_DIR = Path(__file__).resolve().parent
 if str(GATEWAY_DIR) not in sys.path:
     sys.path.insert(0, str(GATEWAY_DIR))
 
+from backends import (
+    Backend,
+    NftablesBackend,
+    all_counter_values,
+    atomic_write,
+    command,
+    device_reservations_from_snapshot,
+    gateway_devices_from_snapshot,
+    nft_quote,
+    render_device_sync,
+    render_dhcp,
+    render_policy_sync,
+    render_rules,
+    require_root_linux,
+)
 from opnsense import (
     OPNsenseBackend,
     OPNsenseClient,
@@ -209,10 +220,6 @@ def _ipv4(value, label):
     return address
 
 
-def nft_quote(value):
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
 def load_policy_source(config):
     """Build the configured policy input behind the PolicySource interface."""
     spec = config.get("policy_source")
@@ -221,9 +228,9 @@ def load_policy_source(config):
     return build_policy_source({"type": "sqlite", "path": str(config["database_path"])})
 
 
-def policy_snapshot(config):
+def policy_snapshot(config, now=None):
     snapshot = load_policy_source(config).fetch()
-    return snapshot, active_policies_from_snapshot(snapshot)
+    return snapshot, active_policies_from_snapshot(snapshot, now)
 
 
 def active_ip_policies(database_path, now=None):
@@ -283,316 +290,39 @@ def gateway_devices(database_path, lan_network, lan_address):
     return sorted(devices, key=lambda device: device["id"])
 
 
-def device_reservations_from_snapshot(devices, lan_network, lan_address):
-    reservations = []
-    seen = set()
-    for device in devices:
-        address = device.get("address")
-        mac = device.get("mac")
-        if not isinstance(address, str) or not isinstance(mac, str) or not mac:
-            continue
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError:
-            continue
-        mac = mac.lower().replace("-", ":")
-        if (ip.version != 4 or ip not in lan_network or ip in (lan_network.network_address, lan_network.broadcast_address)
-                or ip == lan_address or not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac)):
-            continue
-        if mac in seen:
-            continue
-        seen.add(mac)
-        reservations.append((mac, ip))
-    return sorted(reservations, key=lambda item: (int(item[1]), item[0]))
+def _nftables_context(config, now=None):
+    snapshot = load_policy_source(config).fetch()
+    now = now if now is not None else datetime.now()
+    return snapshot.rules, now, snapshot.devices
 
 
-def gateway_devices_from_snapshot(devices, lan_network, lan_address):
-    result = []
-    for device in devices:
-        address = device.get("address")
-        if not isinstance(address, str):
-            continue
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError:
-            continue
-        if ip.version != 4 or ip not in lan_network or ip in (lan_network.network_address, lan_network.broadcast_address) or ip == lan_address:
-            continue
-        try:
-            device_id = int(device.get("id"))
-        except (TypeError, ValueError):
-            continue
-        result.append({
-            "id": device_id,
-            "name": device.get("name", ""),
-            "address": str(ip),
-            "mac": device.get("mac", ""),
-            "profile": device.get("profile", ""),
-        })
-    return sorted(result, key=lambda device: device["id"])
-
-
-def render_device_sync(previous, devices, config):
-    previous = {int(item["id"]): item for item in previous if isinstance(item, dict) and str(item.get("id", "")).isdigit()}
-    current = {int(item["id"]): item for item in devices}
-    if {key: item["address"] for key, item in previous.items()} == {key: item["address"] for key, item in current.items()}:
-        return ""
-    lan = nft_quote(config["lan_interface"])
-    wan = nft_quote(config["wan_interface"])
-    lines = ["flush chain inet kira device_counters"]
-    for device_id in previous.keys() - current.keys():
-        lines.extend((f"delete counter inet kira device_{device_id}_up", f"delete counter inet kira device_{device_id}_down"))
-    for device_id in current.keys() - previous.keys():
-        lines.extend((f"add counter inet kira device_{device_id}_up", f"add counter inet kira device_{device_id}_down"))
-    for device_id, device in current.items():
-        address = device["address"]
-        lines.append(f"add rule inet kira device_counters iifname {lan} ip saddr {address} counter name device_{device_id}_up")
-        lines.append(f"add rule inet kira device_counters iifname {wan} ip daddr {address} ct state established,related counter name device_{device_id}_down")
-    return "\n".join(lines) + "\n"
-
-
-def render_rules(config, existing_tables=(), policies=None, devices=()):
-    wan = nft_quote(config["wan_interface"])
-    lan = nft_quote(config["lan_interface"])
-    cidr = config["lan_network"]
-    policies = policies or {"allow": [], "block": []}
-    lines = []
-    if "inet" in existing_tables:
-        lines.append("delete table inet kira")
-    if "nat" in existing_tables:
-        lines.append("delete table ip kira_nat")
-    lines.append("table inet kira {")
-    for action, name in (("allow", "allowed_destinations"), ("block", "blocked_destinations")):
-        lines.extend((f"  set {name} {{", "    type ipv4_addr", "    flags interval"))
-        if policies[action]:
-            lines.append("    elements = { " + ", ".join(str(value) for value in policies[action]) + " }")
-        lines.extend(("  }",))
-    lines.extend((
-        "  counter lan_to_wan { }",
-        "  counter blocked_traffic { }",
-        *(line for device in devices for line in (f"  counter device_{device['id']}_up {{ }}", f"  counter device_{device['id']}_down {{ }}")),
-        "  chain device_counters {",
-        *(f"    iifname {nft_quote(config['lan_interface'])} ip saddr {device['address']} counter name device_{device['id']}_up" for device in devices),
-        *(f"    iifname {nft_quote(config['wan_interface'])} ip daddr {device['address']} ct state established,related counter name device_{device['id']}_down" for device in devices),
-        "  }",
-        "  chain input {",
-        "    type filter hook input priority filter; policy drop;",
-        '    iifname "lo" accept',
-        "    ct state established,related accept",
-        f"    iifname {lan} udp dport 67 accept",
-        f"    iifname {lan} ip saddr {cidr} accept",
-        "  }",
-        "  chain forward {",
-        "    type filter hook forward priority filter; policy drop;",
-        f"    iifname {lan} ip saddr {cidr} ip daddr @blocked_destinations counter name blocked_traffic drop",
-        f"    iifname {lan} jump device_counters",
-        f"    iifname {wan} jump device_counters",
-        f"    iifname {lan} oifname {wan} ip saddr {cidr} ip daddr @allowed_destinations counter name lan_to_wan accept",
-        "    ct state established,related counter name lan_to_wan accept",
-        f"    iifname {lan} oifname {wan} ip saddr {cidr} counter name lan_to_wan accept",
-        "  }",
-        "}",
-        "table ip kira_nat {",
-        "  chain postrouting {",
-        "    type nat hook postrouting priority srcnat; policy accept;",
-        f"    oifname {wan} ip saddr {cidr} masquerade",
-        "  }",
-        "}",
-        "",
-    ))
-    return "\n".join(lines)
-
-
-def render_policy_sync(policies):
-    lines = ["flush set inet kira allowed_destinations", "flush set inet kira blocked_destinations"]
-    for action, name in (("allow", "allowed_destinations"), ("block", "blocked_destinations")):
-        if policies[action]:
-            values = ", ".join(str(value) for value in policies[action])
-            lines.append(f"add element inet kira {name} {{ {values} }}")
-    return "\n".join(lines) + "\n"
-
-
-def render_dhcp(config, reservations=()):
-    network = config["lan_network"]
-    lines = [
-        f"interface={config['lan_interface']}",
-        "bind-interfaces",
-        "port=0",
-        "dhcp-authoritative",
-        f"dhcp-range={config['dhcp_start']},{config['dhcp_end']},{network.netmask},12h",
-        f"dhcp-option=option:router,{config['lan_address']}",
-        "dhcp-option=option:dns-server," + ",".join(str(address) for address in config["dns_servers"]),
-        "dhcp-leasefile=/var/lib/misc/kira-dnsmasq.leases",
-    ]
-    lines.extend(f"dhcp-host={mac},{address}" for mac, address in reservations)
-    return "\n".join(lines) + "\n"
-
-
-def command(args, input_text=None):
-    return subprocess.run(args, input=input_text, text=True, check=True, capture_output=True)
-
-
-def require_root_linux():
-    if sys.platform != "linux":
-        raise RuntimeError("Applying gateway settings requires Linux")
-    if os.geteuid() != 0:
-        raise RuntimeError("Run this action with sudo to manage the network")
-
-
-def atomic_write(path, content, mode=0o644):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        if path.read_text(encoding="utf-8") == content:
-            return False
-    except FileNotFoundError:
-        pass
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as target:
-        target.write(content)
-        temp_path = Path(target.name)
-    os.chmod(temp_path, mode)
-    os.replace(temp_path, path)
-    return True
+def _nftables_backend(config):
+    return NftablesBackend(
+        config,
+        dnsmasq_config=DNSMASQ_CONFIG,
+        status_file=STATUS_FILE,
+        session_file=SESSION_FILE,
+    )
 
 
 def apply_config(config, config_path=DEFAULT_CONFIG):
-    require_root_linux()
-    ip = shutil.which("ip")
-    nft = shutil.which("nft")
-    sysctl = shutil.which("sysctl")
-    dnsmasq = shutil.which("dnsmasq")
-    if not all((ip, nft, sysctl, dnsmasq)):
-        raise RuntimeError("Install iproute2, nftables, dnsmasq, and procps before applying the gateway")
-    for interface in (config["wan_interface"], config["lan_interface"]):
-        command([ip, "link", "show", "dev", interface])
-    routes = command([ip, "-4", "route", "show", "default"]).stdout.splitlines()
-    if not any(re.search(rf"(?:^|\s)dev\s+{re.escape(config['wan_interface'])}(?:\s|$)", route) for route in routes):
-        raise RuntimeError(f"No IPv4 default route uses WAN interface {config['wan_interface']}; configure WAN connectivity first")
-
-    snapshot, policies = policy_snapshot(config)
-    reservations = device_reservations_from_snapshot(snapshot.devices, config["lan_network"], config["lan_address"])
-    dhcp_config = render_dhcp(config, reservations)
-    atomic_write(DNSMASQ_CONFIG, dhcp_config, 0o640)
-    command([dnsmasq, "--test", f"--conf-file={DNSMASQ_CONFIG}"])
-    table_state = {}
-    for family, name, key in (("inet", "kira", "inet"), ("ip", "kira_nat", "nat")):
-        check = subprocess.run([nft, "list", "table", family, name], text=True, capture_output=True)
-        if check.returncode == 0:
-            table_state[key] = True
-        elif "Operation not permitted" in check.stderr:
-            raise RuntimeError(check.stderr.strip())
-    devices = gateway_devices_from_snapshot(snapshot.devices, config["lan_network"], config["lan_address"])
-    rules = render_rules(config, table_state, policies, devices)
-    command([nft, "-c", "-f", "-"], rules)
-    command([ip, "address", "replace", f"{config['lan_address']}/{config['lan_network'].prefixlen}", "dev", config["lan_interface"]])
-    command([ip, "link", "set", "dev", config["lan_interface"], "up"])
-    command([nft, "-f", "-"], rules)
-    command([sysctl, "-w", "net.ipv4.ip_forward=1"])
-    atomic_write(SESSION_FILE, str(uuid.uuid4()) + "\n", 0o644)
-    write_status(config)
+    rules, now, devices = _nftables_context(config)
+    _nftables_backend(config).apply_policy(rules, now, devices)
 
 
 def sync_policy(config):
-    require_root_linux()
-    nft = shutil.which("nft")
-    if not nft:
-        raise RuntimeError("Install nftables before syncing IP rules")
-    snapshot, policies = policy_snapshot(config)
-    script = render_policy_sync(policies)
-    command([nft, "-c", "-f", "-"], script)
-    command([nft, "-f", "-"], script)
-    devices = gateway_devices_from_snapshot(snapshot.devices, config["lan_network"], config["lan_address"])
-    try:
-        previous_status = json.loads(status_path_for(config).read_text(encoding="utf-8"))
-        previous_devices = previous_status.get("devices", []) if isinstance(previous_status, dict) else []
-    except (OSError, ValueError, json.JSONDecodeError):
-        previous_devices = []
-    device_script = render_device_sync(previous_devices, devices, config)
-    if device_script:
-        command([nft, "-c", "-f", "-"], device_script)
-        command([nft, "-f", "-"], device_script)
-    reservations = device_reservations_from_snapshot(snapshot.devices, config["lan_network"], config["lan_address"])
-    dhcp_config = render_dhcp(config, reservations)
-    if atomic_write(DNSMASQ_CONFIG, dhcp_config, 0o640):
-        active = subprocess.run(["systemctl", "is-active", "--quiet", "kira-dhcp.service"], capture_output=True)
-        if active.returncode == 0:
-            command(["systemctl", "restart", "kira-dhcp.service"])
-    write_status(config)
-    return policies
+    rules, now, devices = _nftables_context(config)
+    return _nftables_backend(config).sync_policy(rules, now, devices)
 
 
 def stop_gateway(config):
-    require_root_linux()
-    nft = shutil.which("nft")
-    ip = shutil.which("ip")
-    sysctl = shutil.which("sysctl")
-    if not all((nft, ip, sysctl)):
-        raise RuntimeError("Install iproute2, nftables, and procps before stopping the gateway")
-    write_status(config)
-    for family, name in (("inet", "kira"), ("ip", "kira_nat")):
-        result = subprocess.run([nft, "delete", "table", family, name], text=True, capture_output=True)
-        if result.returncode != 0 and "No such file or directory" not in result.stderr:
-            raise RuntimeError(result.stderr.strip())
-    network = config["lan_network"]
-    subprocess.run([ip, "address", "del", f"{config['lan_address']}/{network.prefixlen}", "dev", config["lan_interface"]], text=True, capture_output=True)
-    command([sysctl, "-w", "net.ipv4.ip_forward=0"])
-    write_status(config)
-
-
-def all_counter_values(nft):
-    result = subprocess.run([nft, "list", "counters", "table", "inet", "kira"], text=True, capture_output=True)
-    values = {}
-    for name, packets, byte_count in re.findall(r"counter\s+([A-Za-z0-9_]+)\s*\{\s*packets\s+(\d+)\s+bytes\s+(\d+)", result.stdout, re.S):
-        values[name] = {"packets": int(packets), "bytes": int(byte_count)}
-    return values
+    rules, now, devices = _nftables_context(config)
+    _nftables_backend(config).stop(rules, now, devices)
 
 
 def gateway_status(config):
-    if sys.platform != "linux":
-        raise RuntimeError("Gateway status is available on Linux")
-    ip = shutil.which("ip")
-    nft = shutil.which("nft")
-    sysctl = shutil.which("sysctl")
-    systemctl = shutil.which("systemctl")
-    if not all((ip, nft, sysctl, systemctl)):
-        raise RuntimeError("Status requires iproute2, nftables, procps, and systemd")
-    routes = subprocess.run([ip, "-4", "route", "show", "default"], text=True, capture_output=True)
-    forwarding = subprocess.run([sysctl, "-n", "net.ipv4.ip_forward"], text=True, capture_output=True)
-    result = {
-        "wan_interface": config["wan_interface"],
-        "lan_interface": config["lan_interface"],
-        "lan_address": f"{config['lan_address']}/{config['lan_network'].prefixlen}",
-        "wan_default_route": routes.returncode == 0 and any(
-            re.search(rf"(?:^|\s)dev\s+{re.escape(config['wan_interface'])}(?:\s|$)", line)
-            for line in routes.stdout.splitlines()
-        ),
-        "ipv4_forwarding": forwarding.stdout.strip() == "1",
-    }
-    try:
-        result["session_id"] = SESSION_FILE.read_text(encoding="utf-8").strip()
-    except OSError:
-        result["session_id"] = ""
-    snapshot, policies = policy_snapshot(config)
-    result["active_ip_allow_rules"] = len(policies["allow"])
-    result["active_ip_block_rules"] = len(policies["block"])
-    counters = all_counter_values(nft)
-    result["forwarded"] = counters.get("lan_to_wan", {"packets": 0, "bytes": 0})
-    result["blocked"] = counters.get("blocked_traffic", {"packets": 0, "bytes": 0})
-    devices = gateway_devices_from_snapshot(snapshot.devices, config["lan_network"], config["lan_address"])
-    result["devices"] = [{
-        **device,
-        "upload": counters.get(f"device_{device['id']}_up", {"packets": 0, "bytes": 0}),
-        "download": counters.get(f"device_{device['id']}_down", {"packets": 0, "bytes": 0}),
-    } for device in devices]
-    for family, name, key in (("inet", "kira", "filter_table"), ("ip", "kira_nat", "nat_table")):
-        table = subprocess.run([nft, "list", "table", family, name], text=True, capture_output=True)
-        result[key] = table.returncode == 0
-    for service in ("kira-gateway.service", "kira-dhcp.service", "kira-policy-sync.timer"):
-        active = subprocess.run([systemctl, "is-active", service], text=True, capture_output=True)
-        result[service.removesuffix(".service")] = active.stdout.strip() or "inactive"
-    result["available"] = True
-    result["active"] = all((result["wan_default_route"], result["ipv4_forwarding"], result["filter_table"], result["nat_table"])) and result["kira-gateway"] == "active" and result["kira-dhcp"] == "active"
-    result["last_updated"] = datetime.now().astimezone().isoformat()
-    return result
+    rules, now, devices = _nftables_context(config)
+    return _nftables_backend(config).get_status(rules, now, devices)
 
 
 def status_path_for(config):
@@ -726,11 +456,8 @@ def main():
             print("KIRA OPNsense backend applied: managed aliases and firewall rules are active.")
             return 0
         if options.action == "plan":
-            _, policies = policy_snapshot(config)
-            print("# nftables rules")
-            print(render_rules(config, policies=policies), end="")
-            print("\n# dnsmasq DHCP configuration")
-            print(render_dhcp(config), end="")
+            rules, now, devices = _nftables_context(config)
+            print(_nftables_backend(config).plan(rules, now), end="")
             return 0
         if options.action == "status":
             print(json.dumps(gateway_status(config), indent=2))
