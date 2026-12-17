@@ -51,6 +51,14 @@ class FakeOPNsenseClient:
         self.rules = {}
         self.calls = []
         self.counter = 0
+        self.lease_payload = {"rows": []}
+        self.gateway_payload = {"items": [{"name": "OPNsense", "status": "none", "default": True}]}
+        self.interface_payload = {"message": {
+            "status": {"value": "up"},
+            "packets transmitted": {"value": "5"},
+            "bytes transmitted": {"value": "500"},
+        }}
+        self.api_error = None
 
     def _next_uuid(self, prefix):
         self.counter += 1
@@ -63,8 +71,8 @@ class FakeOPNsenseClient:
             for object_uuid, item in sorted(self.aliases.items())
         ]
 
-    def search_rules(self):
-        self.calls.append(("search_rules",))
+    def search_rules(self, **query):
+        self.calls.append(("search_rules", dict(query)))
         return [
             {"uuid": object_uuid, **dict(item)}
             for object_uuid, item in sorted(self.rules.items())
@@ -113,6 +121,24 @@ class FakeOPNsenseClient:
 
     def apply_filter(self):
         self.calls.append(("apply_filter",))
+
+    def read_dhcp_leases(self, backend="dnsmasq"):
+        self.calls.append(("read_dhcp_leases", backend))
+        if self.api_error:
+            raise self.api_error
+        return self.lease_payload
+
+    def read_gateway_status(self):
+        self.calls.append(("read_gateway_status",))
+        if self.api_error:
+            raise self.api_error
+        return self.gateway_payload
+
+    def read_interface_status(self, interface=None):
+        self.calls.append(("read_interface_status", interface))
+        if self.api_error:
+            raise self.api_error
+        return self.interface_payload
 
     def write_calls(self):
         write_names = {
@@ -566,6 +592,61 @@ class BackendTests(unittest.TestCase):
         block_alias = next(alias for alias in self.client.aliases.values() if alias["name"] == ALIAS_NAMES["block"])
         self.assertEqual(block_alias["content"], "203.0.113.128/25")
         self.assertEqual(int(next(rule for rule in self.client.rules.values() if rule["action"] == "pass")["sequence"]), 1)
+
+    def test_list_leases_maps_active_opnsense_records_to_devices_contract(self):
+        import time
+
+        self.client.lease_payload = {"rows": [
+            {"address": "192.168.50.20", "hwaddr": "AA-BB-CC-DD-EE-FF", "hostname": "laptop", "expire": int(time.time()) + 3600},
+            {"address": "192.168.50.21", "hwaddr": "00:11:22:33:44:55", "hostname": "static-box", "lease_type": "static", "expire": 0},
+            {"address": "192.168.50.22", "hwaddr": "00:11:22:33:44:66", "hostname": "expired", "expire": int(time.time()) - 1},
+            {"address": "2001:db8::1", "hwaddr": "00:11:22:33:44:77", "hostname": "v6", "expire": 0},
+            {"address": "192.168.50.23", "hwaddr": "invalid", "hostname": "bad"},
+        ]}
+        leases = self.backend.list_leases()
+        self.assertEqual(len(leases), 2)
+        laptop = next(lease for lease in leases if lease["hostname"] == "laptop")
+        self.assertEqual(laptop["address"], "192.168.50.20")
+        self.assertEqual(laptop["mac"], "aa:bb:cc:dd:ee:ff")
+        self.assertTrue(laptop["expires_at"].endswith(":00"))
+        self.assertEqual(set(("address", "mac", "hostname", "expires_at")) - set(laptop), set())
+        static = next(lease for lease in leases if lease["hostname"] == "static-box")
+        self.assertEqual(static["expires_at"], "Static")
+
+    def test_get_status_matches_dashboard_contract_includes_sync_and_counters(self):
+        from ipaddress import ip_network
+
+        self.backend.sync(policies(block=[ip_network("203.0.113.0/24")]))
+        next(iter(self.client.rules.values())).update({"packets": "7", "bytes": "700"})
+        rules = [normalize_rule({
+            "rule_type": "ip", "target": "203.0.113.0/24", "action": "block",
+        })]
+        result = self.backend.get_status(rules, datetime(2026, 1, 5, 12, 0))
+        self.assertEqual(result["backend"], "opnsense")
+        self.assertTrue(result["available"])
+        self.assertTrue(result["active"])
+        self.assertEqual(result["wan_gateway_state"], "online")
+        self.assertEqual(result["active_ip_block_rules"], 1)
+        self.assertEqual(result["blocked"], {"packets": 7, "bytes": 700})
+        self.assertEqual(result["forwarded"], {"packets": 5, "bytes": 500})
+        self.assertIsNotNone(result["last_successful_sync_at"])
+        self.assertIn("last_updated", result)
+        self.assertEqual(result["kira-gateway"], "active")
+
+    def test_get_status_returns_degraded_shape_when_opnsense_is_unreachable(self):
+        from ipaddress import ip_network
+        from opnsense_client import UnreachableError
+
+        self.backend.sync(policies(block=[ip_network("203.0.113.0/24")]))
+        last_sync = json.loads(self.state_path.read_text(encoding="utf-8"))["last_successful_sync_at"]
+        self.client.api_error = UnreachableError("firewall offline")
+        result = self.backend.get_status([], datetime(2026, 1, 5, 12, 0))
+        self.assertFalse(result["available"])
+        self.assertFalse(result["active"])
+        self.assertTrue(result["degraded"])
+        self.assertEqual(result["backend"], "opnsense")
+        self.assertEqual(result["last_successful_sync_at"], last_sync)
+        self.assertEqual(result["errors"], ["firewall offline"])
 
 
 class ClientTests(unittest.TestCase):

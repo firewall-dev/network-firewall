@@ -140,6 +140,9 @@ def _load_opnsense_config(data):
     wan_interface = section.get("wan_interface", data.get("wan_interface", "OPNsense"))
     if not isinstance(wan_interface, str) or not wan_interface.strip():
         raise ValueError("opnsense.wan_interface must be a non-empty string")
+    dhcp_backend = section.get("dhcp_backend", "dnsmasq")
+    if dhcp_backend not in ("dnsmasq", "kea", "dhcpv4"):
+        raise ValueError("opnsense.dhcp_backend must be dnsmasq, kea, or dhcpv4")
     normalized_section = dict(section)
     normalized_section.update({
         "url": url,
@@ -149,6 +152,7 @@ def _load_opnsense_config(data):
         "source_network": source_network,
         "timeout": float(timeout),
         "sequence": sequence,
+        "dhcp_backend": dhcp_backend,
     })
     return {
         "opnsense": normalized_section,
@@ -364,6 +368,8 @@ def build_opnsense_backend(config):
         "source_network": config["source_network"],
         "sequence": config.get("sequence"),
         "wan_interface": config.get("wan_interface"),
+        "wan_gateway": section.get("wan_gateway"),
+        "dhcp_backend": section.get("dhcp_backend", "dnsmasq"),
     }
     return OPNsenseBackend(client, state_store, options)
 
@@ -372,14 +378,16 @@ def opnsense_apply(config, action="apply"):
     snapshot, policies = policy_snapshot(config)
     backend = build_opnsense_backend(config)
     result = backend.apply_policy(snapshot.rules)
-    status = backend.status_after_sync(policies, result)
+    status = backend.get_status(snapshot.rules)
     write_status_value(config, status)
     return policies, result
 
 
 def opnsense_status(config):
-    snapshot, policies = policy_snapshot(config)
-    return build_opnsense_backend(config).status(policies)
+    snapshot, _policies = policy_snapshot(config)
+    status = build_opnsense_backend(config).get_status(snapshot.rules)
+    write_status_value(config, status)
+    return status
 
 
 def opnsense_stop(config):

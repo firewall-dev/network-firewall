@@ -11,7 +11,9 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
+import time
 import uuid as uuid_module
 
 from opnsense_client import OPNsenseClient, OPNsenseAPIError as OPNsenseError
@@ -21,6 +23,8 @@ from policy import active_policies_from_rules
 OWNER_MARKER = "KIRA managed"
 ALIAS_NAMES = {"allow": "KIRA_ALLOW_V4", "block": "KIRA_BLOCK_V4"}
 STATE_VERSION = 1
+MAX_LEASES = 1000
+MAC_RE = re.compile(r"^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$")
 
 
 class OwnershipError(OPNsenseError):
@@ -489,6 +493,7 @@ class OPNsenseBackend:
                 self.client.apply_filter()
             proposed["pending_alias_reconfigure"] = False
             proposed["pending_filter_apply"] = False
+            proposed["last_successful_sync_at"] = datetime.now().astimezone().isoformat()
             if original is None or proposed != original or operations:
                 self.state_store.save(proposed)
         except Exception as error:
@@ -700,3 +705,193 @@ class OPNsenseBackend:
         if errors:
             status["errors"] = errors[:5]
         return status
+
+    @staticmethod
+    def _rows(payload):
+        if isinstance(payload, list):
+            return [row for row in payload if isinstance(row, dict)]
+        if isinstance(payload, dict):
+            rows = payload.get("rows", payload.get("items", []))
+            if isinstance(rows, list):
+                return [row for row in rows if isinstance(row, dict)]
+        return []
+
+    @staticmethod
+    def _lease_expiry(row, now):
+        lease_type = str(row.get("lease_type", row.get("type", ""))).lower()
+        value = row.get("expire", row.get("expires", row.get("ends", row.get("expiry"))))
+        if lease_type == "static" or value in (None, "", 0, "0", 0x7FFFFFFF, str(0x7FFFFFFF), "never", "infinite"):
+            return "Static", False
+        try:
+            timestamp = float(value)
+        except (TypeError, ValueError):
+            try:
+                expiry = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except ValueError:
+                return str(value)[:64], False
+            return expiry.astimezone().isoformat(timespec="minutes"), expiry.timestamp() <= now
+        if timestamp <= now:
+            return "", True
+        return datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="minutes"), False
+
+    def list_leases(self):
+        """Return current DHCP leases in the shape used by KIRA's Devices page."""
+        backend = self.options.get("dhcp_backend", "dnsmasq")
+        payload = self.client.read_dhcp_leases(backend)
+        now = time.time()
+        leases = {}
+        for row in self._rows(payload):
+            address = row.get("address", row.get("ip", row.get("ipaddr", "")))
+            mac = row.get("hwaddr", row.get("mac", row.get("mac_address", "")))
+            try:
+                address = str(ipaddress.ip_address(str(address)))
+            except ValueError:
+                continue
+            if ipaddress.ip_address(address).version != 4:
+                continue
+            mac = str(mac).strip().lower().replace("-", ":")
+            if not MAC_RE.fullmatch(mac):
+                continue
+            expires_at, expired = self._lease_expiry(row, now)
+            if expired:
+                continue
+            hostname = row.get("hostname", row.get("host", ""))
+            if hostname in (None, "*", "-"):
+                hostname = ""
+            lease = {
+                "address": address,
+                "mac": mac,
+                "hostname": str(hostname)[:255],
+                "expires_at": expires_at,
+                "device_name": "",
+                "profile": "",
+                "traffic": None,
+            }
+            leases[(mac, address)] = lease
+            if len(leases) >= MAX_LEASES:
+                break
+        return sorted(leases.values(), key=lambda row: (row["hostname"].casefold(), row["address"]))
+
+    @staticmethod
+    def _unwrap_values(payload):
+        if not isinstance(payload, dict):
+            return {}
+        payload = payload.get("message", payload)
+        if not isinstance(payload, dict):
+            return {}
+        return {
+            key: (value.get("value") if isinstance(value, dict) else value)
+            for key, value in payload.items()
+        }
+
+    @staticmethod
+    def _counter_value(row, name):
+        candidates = [row.get(name), row.get(f"{name}_count")]
+        stats = row.get("statistics") or row.get("counters")
+        if isinstance(stats, dict):
+            candidates.extend((stats.get(name), stats.get(name.replace("_", " "))))
+        for candidate in candidates:
+            if isinstance(candidate, dict):
+                candidate = candidate.get("value")
+            try:
+                if candidate not in (None, "", "~", "-"):
+                    return max(0, int(float(candidate)))
+            except (TypeError, ValueError):
+                continue
+        return 0
+
+    def get_status(self, rules, now=None):
+        """Return the dashboard status payload, degrading safely if API access fails."""
+        policies = self._coerce_policies(rules, now)
+        try:
+            status = self.status(policies)
+            gateway_payload = self.client.read_gateway_status()
+            gateway_rows = self._rows(gateway_payload)
+            wanted_gateway = str(self.options.get("wan_gateway") or self.options.get("wan_interface") or "").casefold()
+            gateway = next((row for row in gateway_rows if str(row.get("name", "")).casefold() == wanted_gateway), None)
+            if gateway is None:
+                gateway = next((row for row in gateway_rows if str(row.get("default", "")).lower() in ("1", "true", "yes")), None)
+            if gateway is None and gateway_rows:
+                gateway = gateway_rows[0]
+            raw_gateway_state = str((gateway or {}).get("status", "unknown")).strip().lower()
+            gateway_online = raw_gateway_state in ("none", "online", "up", "active", "ok")
+            gateway_state = "online" if gateway_online else "degraded" if raw_gateway_state in ("loss", "delay", "warning") else "down" if raw_gateway_state in ("down", "offline") else "unknown"
+
+            interface_state = "unknown"
+            forwarded = {"packets": 0, "bytes": 0}
+            try:
+                interface_payload = self.client.read_interface_status(self.options.get("wan_interface"))
+                interface = self._unwrap_values(interface_payload)
+                interface_state = str(interface.get("status", "unknown")).lower()
+                forwarded = {
+                    "packets": self._counter_value(interface, "packets transmitted"),
+                    "bytes": self._counter_value(interface, "bytes transmitted"),
+                }
+            except OPNsenseError:
+                pass
+
+            counters = {"packets": 0, "bytes": 0}
+            state = self.state_store.load()
+            owner_id = state["owner_id"] if state else None
+            for row in self._rows(self.client.search_rules(show_all=1)):
+                if owner_id is None or not _is_owned(self._row_marker(row, "rule"), owner_id):
+                    continue
+                action = str(row.get("action", "")).lower()
+                if action in ("block", "reject", "drop"):
+                    counters["packets"] += self._counter_value(row, "packets")
+                    counters["bytes"] += self._counter_value(row, "bytes")
+
+            lease_available = True
+            try:
+                self.list_leases()
+            except OPNsenseError:
+                lease_available = False
+            active = bool(status["filter_table"] and gateway_online and interface_state not in ("down", "no carrier"))
+            status.update({
+                "backend": "opnsense",
+                "available": True,
+                "degraded": not active or not lease_available,
+                "active": active,
+                "wan_gateway_state": gateway_state,
+                "wan_gateway": gateway or {},
+                "wan_default_route": gateway_online,
+                "ipv4_forwarding": active,
+                "forwarding_state": "active" if active else "degraded",
+                "wan_interface_state": interface_state,
+                "forwarded": forwarded,
+                "blocked": counters,
+                "nat_table": True,
+                "kira-gateway": "active" if active else "degraded",
+                "kira-dhcp": "active" if lease_available else "unavailable",
+                "kira-policy-sync.timer": "unknown",
+                "service_state": "active" if active else "degraded",
+                "last_successful_sync_at": (state or {}).get("last_successful_sync_at"),
+                "last_updated": datetime.now().astimezone().isoformat(),
+            })
+            return status
+        except OPNsenseError as error:
+            status = self._status_base(policies)
+            state = self.state_store.load()
+            status.update({
+                "backend": "opnsense",
+                "available": False,
+                "active": False,
+                "degraded": True,
+                "wan_default_route": False,
+                "ipv4_forwarding": False,
+                "forwarding_state": "unavailable",
+                "wan_gateway_state": "unknown",
+                "wan_interface_state": "unknown",
+                "filter_table": False,
+                "nat_table": False,
+                "kira-gateway": "unavailable",
+                "kira-dhcp": "unavailable",
+                "kira-policy-sync.timer": "unknown",
+                "service_state": "unavailable",
+                "managed_aliases": {},
+                "managed_rules": {},
+                "last_successful_sync_at": (state or {}).get("last_successful_sync_at"),
+                "last_updated": datetime.now().astimezone().isoformat(),
+                "errors": [str(error)[:240]],
+            })
+            return status
