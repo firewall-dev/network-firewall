@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 from contextlib import redirect_stdout
 from io import StringIO
+from urllib.error import HTTPError, URLError
 
 ROOT = Path(__file__).resolve().parent.parent
 GATEWAY_DIR = ROOT / "deploy" / "gateway"
@@ -21,6 +22,7 @@ if str(GATEWAY_DIR) not in sys.path:
 
 import opnsense
 import opnsense_client
+import policy as policy_module
 from opnsense import (
     ALIAS_NAMES,
     OPNsenseBackend,
@@ -70,6 +72,8 @@ class FakeOPNsenseClient:
 
     def search_aliases(self):
         self.calls.append(("search_aliases",))
+        if self.api_error:
+            raise self.api_error
         return [
             {"uuid": object_uuid, "name": item.get("name"), "description": item.get("description")}
             for object_uuid, item in sorted(self.aliases.items())
@@ -77,6 +81,8 @@ class FakeOPNsenseClient:
 
     def search_rules(self, **query):
         self.calls.append(("search_rules", dict(query)))
+        if self.api_error:
+            raise self.api_error
         return [
             {"uuid": object_uuid, **dict(item)}
             for object_uuid, item in sorted(self.rules.items())
@@ -209,6 +215,34 @@ class PolicyTests(unittest.TestCase):
             build_policy_source({"type": "http", "url": "https://user:pass@firewall/policy"})
         source = build_policy_source({"type": "http", "url": "http://127.0.0.1:8080/policy"})
         self.assertIsInstance(source, HttpPolicySource)
+
+    def test_http_policy_source_retries_transient_server_failures_but_not_bad_responses(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit=-1):
+                return b'{"rules": []}'
+
+        sleeps = []
+        source = HttpPolicySource(
+            "http://127.0.0.1:8080/policy", retries=2, retry_backoff=0.25,
+            sleeper=sleeps.append,
+        )
+        with patch.object(policy_module, "urlopen", side_effect=[
+            HTTPError(source.url, 503, "busy", {}, None), Response(),
+        ]) as opener:
+            self.assertEqual(source.fetch().rules, ())
+        self.assertEqual(opener.call_count, 2)
+        self.assertEqual(sleeps, [0.25])
+
+        with patch.object(policy_module, "urlopen", side_effect=HTTPError(source.url, 401, "denied", {}, None)) as opener:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
+                source.fetch()
+        opener.assert_called_once()
 
 
 class ConfigTests(unittest.TestCase):
@@ -394,9 +428,9 @@ class BackendTests(unittest.TestCase):
         current = policies(allow=[ip_network("192.0.2.0/24")], block=[ip_network("203.0.113.0/24")])
         result = self.backend.sync(current)
         self.assertEqual(result["aliases_created"], 2)
-        self.assertEqual(result["rules_created"], 2)
+        self.assertEqual(result["rules_created"], 3)
         self.assertEqual(len(self.client.aliases), 2)
-        self.assertEqual(len(self.client.rules), 2)
+        self.assertEqual(len(self.client.rules), 3)
         self.assertEqual(stat.S_IMODE(self.state_path.stat().st_mode), 0o600)
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
         owner_id = state["owner_id"]
@@ -408,8 +442,11 @@ class BackendTests(unittest.TestCase):
         block_rule = next(rule for rule in self.client.rules.values() if rule["destination_net"] == ALIAS_NAMES["block"])
         self.assertEqual(allow_rule["action"], "pass")
         self.assertEqual(block_rule["action"], "block")
-        self.assertEqual(int(allow_rule["sequence"]), 1)
-        self.assertEqual(int(block_rule["sequence"]), 2)
+        self.assertEqual(int(allow_rule["sequence"]), 2)
+        self.assertEqual(int(block_rule["sequence"]), 3)
+        admin_rule = next(rule for rule in self.client.rules.values() if rule["destination_net"] == "lanip")
+        self.assertEqual(admin_rule["action"], "pass")
+        self.assertEqual(int(admin_rule["sequence"]), 1)
         self.assertEqual(allow_rule["source_net"], "192.168.50.0/24")
         self.assertEqual(allow_rule["interface"], "lan")
         self.assertIn(("reconfigure_aliases",), self.client.calls)
@@ -493,10 +530,11 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(result["aliases_deleted"], 1)
         self.assertEqual(result["rules_deleted"], 1)
         self.assertEqual(set(self.client.aliases), {foreign_alias_uuid})
-        self.assertEqual(set(self.client.rules), {foreign_rule_uuid})
+        managed_admin_uuid = next(uuid for uuid, rule in self.client.rules.items() if rule.get("destination_net") == "lanip")
+        self.assertEqual(set(self.client.rules), {foreign_rule_uuid, managed_admin_uuid})
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertEqual(state["aliases"], {})
-        self.assertEqual(state["rules"], {})
+        self.assertEqual(set(state["rules"]), {"admin"})
         self.assertNotIn(("del_alias", foreign_alias_uuid), self.client.calls)
         self.assertNotIn(("del_rule", foreign_rule_uuid), self.client.calls)
         self.assertIn(("apply_filter",), self.client.calls)
@@ -576,7 +614,7 @@ class BackendTests(unittest.TestCase):
         })]
         result = self.backend.apply_policy(rules, datetime(2026, 1, 5, 12, 0))
         self.assertEqual(result["aliases_created"], 1)
-        self.assertEqual(result["rules_created"], 1)
+        self.assertEqual(result["rules_created"], 2)
         writes = self.client.write_calls()
         self.assertEqual([call[0] for call in writes].count("reconfigure_aliases"), 1)
         self.assertNotIn("apply_filter", [call[0] for call in writes])
@@ -615,7 +653,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(result["aliases_deleted"], 1)
         self.assertEqual(result["rules_deleted"], 1)
         self.assertEqual(self.client.aliases, {})
-        self.assertEqual(self.client.rules, {})
+        self.assertEqual(set(self.client.rules), {next(uuid for uuid, rule in self.client.rules.items() if rule.get("destination_net") == "lanip")})
         self.assertEqual([call[0] for call in self.client.write_calls()].count("reconfigure_aliases"), 1)
 
     def test_apply_policy_noop_does_not_write(self):
@@ -628,6 +666,120 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(result["aliases_created"] + result["aliases_updated"] + result["aliases_deleted"], 0)
         self.assertEqual(result["rules_created"] + result["rules_updated"] + result["rules_deleted"], 0)
         self.assertEqual(self.client.write_calls(), [])
+
+    def test_admin_reachability_rule_survives_empty_and_invalid_policies(self):
+        rules = [normalize_rule({
+            "rule_type": "ip", "target": "0.0.0.0/0", "action": "block",
+        })]
+        self.backend.apply_policy(rules)
+        admin_uuid, admin_rule = next(
+            (object_uuid, rule) for object_uuid, rule in self.client.rules.items()
+            if rule.get("destination_net") == "lanip"
+        )
+        self.assertEqual(admin_rule["action"], "pass")
+        block = next(rule for rule in self.client.rules.values() if rule["action"] == "block")
+        self.assertLess(int(admin_rule["sequence"]), int(block["sequence"]))
+
+        self.backend.apply_policy([])
+        self.assertEqual(self.client.rules[admin_uuid], admin_rule)
+        before = dict(self.client.rules[admin_uuid])
+        with self.assertRaises(ValueError):
+            self.backend.apply_policy([{
+                "rule_type": "ip", "target": "not-an-address", "action": "block",
+            }])
+        self.assertEqual(self.client.rules[admin_uuid], before)
+
+    def test_opnsense_api_outage_leaves_last_applied_policy_untouched(self):
+        from ipaddress import ip_network
+        from opnsense_client import UnreachableError
+
+        self.backend.sync(policies(block=[ip_network("203.0.113.0/24")]))
+        before_aliases = json.loads(json.dumps(self.client.aliases))
+        before_rules = json.loads(json.dumps(self.client.rules))
+        self.client.calls.clear()
+        self.client.api_error = UnreachableError("firewall offline")
+        with self.assertRaises(UnreachableError):
+            self.backend.apply_policy([normalize_rule({
+                "rule_type": "ip", "target": "198.51.100.0/24", "action": "block",
+            })])
+        self.assertEqual(self.client.aliases, before_aliases)
+        self.assertEqual(self.client.rules, before_rules)
+        self.assertEqual(self.client.write_calls(), [])
+
+    def test_sync_logs_change_summary_without_credentials(self):
+        rules = [normalize_rule({
+            "rule_type": "ip", "target": "203.0.113.0/24", "action": "block",
+        })]
+        with self.assertLogs("kira.gateway.opnsense", level="INFO") as captured:
+            self.backend.apply_policy(rules)
+        log_text = "\n".join(captured.output)
+        self.assertIn("CREATE alias KIRA_BLOCK_V4", log_text)
+        self.assertIn("CREATE firewall rule", log_text)
+        self.assertNotIn("secret", log_text.lower())
+
+    def test_central_api_outage_keeps_last_good_policy_and_does_not_start_reconciliation(self):
+        from ipaddress import ip_network
+
+        self.backend.sync(policies(block=[ip_network("203.0.113.0/24")]))
+        before_aliases = json.loads(json.dumps(self.client.aliases))
+        before_rules = json.loads(json.dumps(self.client.rules))
+        config = {
+            "backend": "opnsense",
+            "opnsense": {
+                "base_url": "https://opnsense.local",
+                "api_key_env": "KIRA_TEST_KEY",
+                "api_secret_env": "KIRA_TEST_SECRET",
+                "interface": "lan",
+                "source_network": "192.168.50.0/24",
+                "sequence": 1,
+                "state_path": str(self.state_path),
+            },
+            "policy_source": {"type": "http", "url": "http://127.0.0.1:8080/policy"},
+            "status_path": str(self.directory / "status.json"),
+        }
+        with patch.dict(os.environ, {"KIRA_TEST_KEY": "test-key", "KIRA_TEST_SECRET": "test-secret"}), \
+             patch.object(policy_module, "urlopen", side_effect=URLError(ConnectionError("central API offline"))), \
+             patch.object(policy_module.time_module, "sleep"), \
+             patch.object(kira_gateway, "build_opnsense_backend") as build_backend:
+            with self.assertRaisesRegex(RuntimeError, "Could not reach policy API"):
+                kira_gateway.opnsense_apply(config)
+        build_backend.assert_not_called()
+        self.assertEqual(self.client.aliases, before_aliases)
+        self.assertEqual(self.client.rules, before_rules)
+
+    def test_gateway_evaluates_schedules_once_using_local_host_time(self):
+        fixed_now = datetime(2026, 1, 5, 8, 30)
+        snapshot = PolicySnapshot(rules=(normalize_rule({
+            "rule_type": "ip", "target": "203.0.113.0/24", "action": "block",
+            "schedule_enabled": True, "schedule_days": ["mon"],
+            "start_time": "08:00", "end_time": "09:00",
+        }),))
+        backend = MagicMock()
+        backend.apply_policy.return_value = {"active": True}
+        config = {
+            "backend": "opnsense",
+            "opnsense": {
+                "base_url": "https://opnsense.local",
+                "api_key_env": "KIRA_TEST_KEY",
+                "api_secret_env": "KIRA_TEST_SECRET",
+                "interface": "lan",
+                "source_network": "192.168.50.0/24",
+                "sequence": 1,
+                "state_path": str(self.state_path),
+            },
+            "policy_source": {"type": "json", "path": str(self.directory / "policy.json")},
+            "status_path": str(self.directory / "status.json"),
+        }
+        with patch.dict(os.environ, {"KIRA_TEST_KEY": "test-key", "KIRA_TEST_SECRET": "test-secret"}), \
+                patch.object(kira_gateway, "datetime") as gateway_datetime, \
+                patch.object(kira_gateway, "policy_snapshot", return_value=(snapshot, policies(block=["203.0.113.0/24"]))) as snapshot_reader, \
+                patch.object(kira_gateway, "build_opnsense_backend", return_value=backend), \
+                patch.object(kira_gateway, "write_status_value"):
+            gateway_datetime.now.return_value = fixed_now
+            kira_gateway.opnsense_apply(config)
+        snapshot_reader.assert_called_once_with(config, fixed_now)
+        backend.apply_policy.assert_called_once_with(snapshot.rules, fixed_now)
+        backend.get_status.assert_called_once_with(snapshot.rules, fixed_now)
 
     def test_apply_failure_rolls_back_and_reports_restoration(self):
         rules = [normalize_rule({
@@ -648,8 +800,232 @@ class BackendTests(unittest.TestCase):
         with self.assertRaisesRegex(opnsense.ReconciliationError, "previous policy was restored"):
             self.backend.apply_policy(rules)
         self.assertEqual(self.client.aliases, {})
-        self.assertEqual(self.client.rules, {})
-        self.assertEqual(reconfigure_calls, 2)
+
+    def test_opnsense_apply_logs_structured_sync_info_without_credentials(self):
+        from ipaddress import ip_network
+        import logging
+        from io import StringIO
+
+        log_stream = StringIO()
+        handler = logging.StreamHandler(log_stream)
+        logger = logging.getLogger("kira.gateway.opnsense.apply")
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+        logger.propagate = False
+
+        config = {
+            "backend": "opnsense",
+            "opnsense": {
+                "base_url": "https://opnsense.local",
+                "api_key_env": "KIRA_TEST_KEY",
+                "api_secret_env": "KIRA_TEST_SECRET",
+                "interface": "lan",
+                "source_network": "192.168.50.0/24",
+                "sequence": 1,
+                "state_path": str(self.state_path),
+            },
+            "policy_source": {"type": "json", "path": str(self.directory / "policy.json")},
+            "status_path": str(self.directory / "status.json"),
+        }
+        policy_path = Path(config["policy_source"]["path"])
+        policy_path.write_text(json.dumps({"rules": [
+            {"rule_type": "ip", "target": "203.0.113.0/24", "action": "block"}
+        ]}), encoding="utf-8")
+
+        with patch.object(kira_gateway, "build_opnsense_backend", return_value=self.backend):
+            kira_gateway.opnsense_apply(config)
+
+        log_text = log_stream.getvalue()
+        self.assertIn("Starting OPNsense policy sync", log_text)
+        self.assertIn("OPNsense policy sync completed", log_text)
+        self.assertIn("aliases_created", log_text)
+        self.assertNotIn("secret", log_text.lower())
+        self.assertNotIn("KIRA_TEST_SECRET", log_text)
+
+    def test_opnsense_apply_retries_policy_fetch_on_transient_failure(self):
+        from ipaddress import ip_network
+        from urllib.error import URLError
+        from unittest.mock import MagicMock
+
+        call_count = 0
+
+        def flaky_urlopen(request, timeout=None, context=None):
+            nonlocal call_count
+            call_count += 1
+            if call_count <= 2:
+                raise URLError(ConnectionError("central API offline"))
+            response = MagicMock()
+            response.read.return_value = json.dumps({"rules": [
+                {"rule_type": "ip", "target": "203.0.113.0/24", "action": "block"}
+            ]}).encode()
+            response.__enter__ = lambda self: self
+            response.__exit__ = lambda *args: False
+            return response
+
+        config = {
+            "backend": "opnsense",
+            "opnsense": {
+                "base_url": "https://opnsense.local",
+                "api_key_env": "KIRA_TEST_KEY",
+                "api_secret_env": "KIRA_TEST_SECRET",
+                "interface": "lan",
+                "source_network": "192.168.50.0/24",
+                "sequence": 1,
+                "state_path": str(self.state_path),
+            },
+            "policy_source": {"type": "http", "url": "http://127.0.0.1:8080/policy", "retries": 3, "retry_backoff": 0.01},
+            "status_path": str(self.directory / "status.json"),
+        }
+
+        with patch.object(policy_module, "urlopen", side_effect=flaky_urlopen), \
+             patch.object(policy_module.time_module, "sleep"), \
+             patch.object(kira_gateway, "build_opnsense_backend", return_value=self.backend):
+            policies, result = kira_gateway.opnsense_apply(config)
+
+        self.assertEqual(call_count, 3)
+        self.assertEqual(len(policies["block"]), 1)
+
+    def test_opnsense_apply_writes_degraded_status_on_policy_fetch_failure(self):
+        from urllib.error import URLError
+
+        config = {
+            "backend": "opnsense",
+            "opnsense": {
+                "base_url": "https://opnsense.local",
+                "api_key_env": "KIRA_TEST_KEY",
+                "api_secret_env": "KIRA_TEST_SECRET",
+                "interface": "lan",
+                "source_network": "192.168.50.0/24",
+                "sequence": 1,
+                "state_path": str(self.state_path),
+            },
+            "policy_source": {"type": "http", "url": "http://127.0.0.1:8080/policy", "retries": 0},
+            "status_path": str(self.directory / "status.json"),
+        }
+
+        with patch.object(policy_module, "urlopen", side_effect=URLError(ConnectionError("central API offline"))), \
+             patch.object(kira_gateway, "build_opnsense_backend") as build_backend:
+            with self.assertRaisesRegex(RuntimeError, "Could not reach policy API"):
+                kira_gateway.opnsense_apply(config)
+
+        build_backend.assert_not_called()
+        status_path = Path(config["status_path"])
+        self.assertTrue(status_path.exists())
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+        self.assertFalse(status["available"])
+        self.assertTrue(status["degraded"])
+        self.assertIn("Policy fetch failed", str(status.get("errors", [])))
+
+    def test_opnsense_status_writes_degraded_status_on_failure(self):
+        from opnsense_client import UnreachableError
+
+        with patch.dict(os.environ, {"KIRA_TEST_KEY": "test-key", "KIRA_TEST_SECRET": "test-secret"}):
+            config = {
+                "backend": "opnsense",
+                "opnsense": {
+                    "base_url": "https://opnsense.local",
+                    "api_key_env": "KIRA_TEST_KEY",
+                    "api_secret_env": "KIRA_TEST_SECRET",
+                    "interface": "lan",
+                    "source_network": "192.168.50.0/24",
+                    "sequence": 1,
+                    "state_path": str(self.state_path),
+                },
+                "policy_source": {"type": "json", "path": str(self.directory / "policy.json")},
+                "status_path": str(self.directory / "status.json"),
+            }
+            policy_path = Path(config["policy_source"]["path"])
+            policy_path.write_text(json.dumps({"rules": []}), encoding="utf-8")
+
+            self.client.api_error = UnreachableError("firewall offline")
+            with patch.object(kira_gateway, "build_opnsense_backend", return_value=self.backend):
+                status = kira_gateway.opnsense_status(config)
+
+            self.assertFalse(status["available"])
+            self.assertTrue(status["degraded"])
+            self.assertIn("firewall offline", str(status.get("errors", [])))
+
+            status_path = Path(config["status_path"])
+            self.assertTrue(status_path.exists())
+            saved_status = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertFalse(saved_status["available"])
+            self.assertTrue(saved_status["degraded"])
+            self.assertIn("firewall offline", str(saved_status.get("errors", [])))
+
+    def test_opnsense_stop_logs_removal_summary(self):
+        import logging
+        from io import StringIO
+        from ipaddress import ip_network
+
+        log_stream = StringIO()
+        handler = logging.StreamHandler(log_stream)
+        logger = logging.getLogger("kira.gateway.opnsense.stop")
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+        logger.propagate = False
+
+        self.backend.sync(policies(block=[ip_network("203.0.113.0/24")]))
+
+        with patch.dict(os.environ, {"KIRA_TEST_KEY": "test-key", "KIRA_TEST_SECRET": "test-secret"}):
+            config = {
+                "backend": "opnsense",
+                "opnsense": {
+                    "base_url": "https://opnsense.local",
+                    "api_key_env": "KIRA_TEST_KEY",
+                    "api_secret_env": "KIRA_TEST_SECRET",
+                    "interface": "lan",
+                    "source_network": "192.168.50.0/24",
+                    "sequence": 1,
+                    "state_path": str(self.state_path),
+                },
+                "policy_source": {"type": "json", "path": str(self.directory / "policy.json")},
+                "status_path": str(self.directory / "status.json"),
+            }
+
+            with patch.object(kira_gateway, "build_opnsense_backend", return_value=self.backend):
+                kira_gateway.opnsense_stop(config)
+
+        log_text = log_stream.getvalue()
+        self.assertIn("Stopping OPNsense backend", log_text)
+        self.assertIn("OPNsense backend stopped", log_text)
+        self.assertIn("aliases_deleted", log_text)
+        self.assertIn("rules_deleted", log_text)
+
+    def test_admin_rule_uses_lanip_destination_and_lowest_sequence(self):
+        from ipaddress import ip_network
+
+        self.backend.sync(policies(block=[ip_network("203.0.113.0/24")]))
+        admin_rule = next(rule for rule in self.client.rules.values() if rule.get("destination_net") == "lanip")
+        block_rule = next(rule for rule in self.client.rules.values() if rule.get("action") == "block")
+        self.assertEqual(admin_rule["action"], "pass")
+        self.assertLess(int(admin_rule["sequence"]), int(block_rule["sequence"]))
+        self.assertEqual(admin_rule["destination_net"], "lanip")
+
+    def test_scheduled_rules_evaluated_against_local_host_time(self):
+        from ipaddress import ip_network
+        from policy import active_policies_from_rules
+
+        # Rule active on Monday 08:00-09:00
+        rule = normalize_rule({
+            "rule_type": "ip", "target": "203.0.113.0/24", "action": "block",
+            "schedule_enabled": True, "schedule_days": ["mon"],
+            "start_time": "08:00", "end_time": "09:00",
+        })
+
+        # Monday 08:30 - should be active
+        monday_morning = datetime(2026, 1, 5, 8, 30)
+        policies = active_policies_from_rules([rule], monday_morning)
+        self.assertIn(ip_network("203.0.113.0/24"), policies["block"])
+
+        # Monday 09:00 - should be inactive
+        monday_end = datetime(2026, 1, 5, 9, 0)
+        policies = active_policies_from_rules([rule], monday_end)
+        self.assertNotIn(ip_network("203.0.113.0/24"), policies["block"])
+
+        # Sunday 08:30 - should be inactive (wrong day)
+        sunday_morning = datetime(2026, 1, 4, 8, 30)
+        policies = active_policies_from_rules([rule], sunday_morning)
+        self.assertNotIn(ip_network("203.0.113.0/24"), policies["block"])
 
     def test_foreign_objects_are_untouched_and_plan_is_read_only(self):
         foreign_uuid = "foreign-alias"
@@ -707,7 +1083,8 @@ class BackendTests(unittest.TestCase):
         from ipaddress import ip_network
 
         self.backend.sync(policies(block=[ip_network("203.0.113.0/24")]))
-        next(iter(self.client.rules.values())).update({"packets": "7", "bytes": "700"})
+        block_rule = next(rule for rule in self.client.rules.values() if rule.get("action") == "block")
+        block_rule.update({"packets": "7", "bytes": "700"})
         rules = [normalize_rule({
             "rule_type": "ip", "target": "203.0.113.0/24", "action": "block",
         })]

@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -30,6 +31,7 @@ SESSION_FILE = Path("/run/kira/gateway-session-id")
 LEASE_FILE = Path("/var/lib/misc/kira-dnsmasq.leases")
 MAX_LEASE_BYTES = 1_048_576
 MAX_LEASES = 1000
+LOGGER = logging.getLogger("kira.gateway.nftables")
 
 
 class Backend(ABC):
@@ -397,6 +399,10 @@ class NftablesBackend(Backend):
             if active.returncode == 0:
                 command(["systemctl", "restart", "kira-dhcp.service"])
         self.write_status(rules, now, devices)
+        LOGGER.info(
+            "nftables policy sync applied allow_networks=%d block_networks=%d device_rules_changed=%s",
+            len(policies["allow"]), len(policies["block"]), bool(device_script),
+        )
         return policies
 
     def stop(self, rules=(), now=None, devices=()):

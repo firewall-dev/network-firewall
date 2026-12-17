@@ -8,17 +8,24 @@ clock and produces collapsed IPv4 allow/block network lists.
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, time
+import errno
 import ipaddress
 import json
 import os
 from pathlib import Path
+import socket
 import ssl
+import time as time_module
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 MAX_POLICY_BYTES = 8 * 1024 * 1024
+DEFAULT_POLICY_RETRIES = 2
+MAX_POLICY_BACKOFF_SECONDS = 2.0
+POLICY_NETWORK_ERRNOS = {errno.ECONNREFUSED, errno.ECONNRESET, errno.EHOSTUNREACH,
+                         errno.ENETUNREACH, errno.ETIMEDOUT, errno.EPIPE}
 
 
 @dataclass(frozen=True)
@@ -289,30 +296,46 @@ class JsonFilePolicySource(PolicySource):
 class HttpPolicySource(PolicySource):
     """Read policy JSON from the dashboard/API service over HTTP(S)."""
 
-    def __init__(self, url, token=None, timeout=15, verify_tls=True, ca_file=None):
+    def __init__(self, url, token=None, timeout=15, verify_tls=True, ca_file=None,
+                 retries=DEFAULT_POLICY_RETRIES, retry_backoff=0.25, sleeper=None):
         self.url = validate_api_url(url, "policy_source.url")
         self.token = token
         self.timeout = timeout
         self.verify_tls = verify_tls
         self.ca_file = ca_file
+        if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= 5:
+            raise ValueError("policy_source.retries must be an integer between 0 and 5")
+        if isinstance(retry_backoff, bool) or not isinstance(retry_backoff, (int, float)) or retry_backoff < 0:
+            raise ValueError("policy_source.retry_backoff must be a non-negative number")
+        self.retries = retries
+        self.retry_backoff = float(retry_backoff)
+        self.sleeper = sleeper or time_module.sleep
 
     def fetch(self):
         headers = {"Accept": "application/json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         request = Request(self.url, headers=headers, method="GET")
-        try:
-            with urlopen(request, timeout=self.timeout, context=_ssl_context(self.verify_tls, self.ca_file)) as response:
-                raw = response.read(MAX_POLICY_BYTES + 1)
-        except HTTPError as error:
-            detail = ""
+        raw = None
+        for attempt in range(self.retries + 1):
             try:
-                detail = error.read(300).decode("utf-8", "replace").strip()
-            except Exception:
-                pass
-            raise RuntimeError(f"Policy API returned HTTP {error.code}" + (f": {detail[:200]}" if detail else "")) from error
-        except (URLError, TimeoutError, OSError) as error:
-            raise RuntimeError(f"Could not reach policy API: {error}") from error
+                with urlopen(request, timeout=self.timeout, context=_ssl_context(self.verify_tls, self.ca_file)) as response:
+                    raw = response.read(MAX_POLICY_BYTES + 1)
+                break
+            except HTTPError as error:
+                if 500 <= error.code <= 599 and attempt < self.retries:
+                    self.sleeper(min(self.retry_backoff * (2 ** attempt), MAX_POLICY_BACKOFF_SECONDS))
+                    continue
+                raise RuntimeError(f"Policy API returned HTTP {error.code}") from error
+            except (URLError, TimeoutError, OSError) as error:
+                cause = error.reason if isinstance(error, URLError) else error
+                retryable = isinstance(cause, (ConnectionError, TimeoutError, socket.gaierror)) or (
+                    isinstance(cause, OSError) and cause.errno in NETWORK_ERRNOS
+                )
+                if retryable and attempt < self.retries:
+                    self.sleeper(min(self.retry_backoff * (2 ** attempt), MAX_POLICY_BACKOFF_SECONDS))
+                    continue
+                raise RuntimeError("Could not reach policy API") from error
         if len(raw) > MAX_POLICY_BYTES:
             raise ValueError("Policy API response is too large")
         try:
@@ -351,6 +374,8 @@ def build_policy_source(spec):
             timeout=timeout,
             verify_tls=verify_tls,
             ca_file=ca_file,
+            retries=spec.get("retries", DEFAULT_POLICY_RETRIES),
+            retry_backoff=spec.get("retry_backoff", 0.25),
         )
     if kind == "sqlite":
         from sqlite_policy import SqlitePolicySource
@@ -390,6 +415,14 @@ def validate_policy_source_spec(spec):
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
             raise ValueError("policy_source.timeout must be a positive number")
         cleaned["timeout"] = timeout
+        retries = spec.get("retries", DEFAULT_POLICY_RETRIES)
+        if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= 5:
+            raise ValueError("policy_source.retries must be an integer between 0 and 5")
+        retry_backoff = spec.get("retry_backoff", 0.25)
+        if isinstance(retry_backoff, bool) or not isinstance(retry_backoff, (int, float)) or retry_backoff < 0:
+            raise ValueError("policy_source.retry_backoff must be a non-negative number")
+        cleaned["retries"] = retries
+        cleaned["retry_backoff"] = float(retry_backoff)
         verify_tls = spec.get("verify_tls", True)
         if not isinstance(verify_tls, bool):
             raise ValueError("policy_source.verify_tls must be a boolean")

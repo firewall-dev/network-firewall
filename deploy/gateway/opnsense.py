@@ -9,6 +9,7 @@ from datetime import datetime
 import copy
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -23,6 +24,7 @@ from policy import active_policies_from_rules
 OWNER_MARKER = "KIRA managed"
 ALIAS_NAMES = {"allow": "KIRA_ALLOW_V4", "block": "KIRA_BLOCK_V4"}
 STATE_VERSION = 1
+LOGGER = logging.getLogger("kira.gateway.opnsense")
 MAX_LEASES = 1000
 MAC_RE = re.compile(r"^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$")
 
@@ -111,7 +113,8 @@ class StateStore:
             if not isinstance(entries, dict):
                 raise OPNsenseError("OPNsense state file is missing managed object UUIDs")
             for key, entry in entries.items():
-                if key not in ("allow", "block") or not isinstance(entry, dict):
+                allowed_keys = ("allow", "block", "admin") if section == "rules" else ("allow", "block")
+                if key not in allowed_keys or not isinstance(entry, dict):
                     raise OPNsenseError("OPNsense state file has an invalid object entry")
                 if not isinstance(entry.get("uuid"), str) or not entry["uuid"].strip():
                     raise OPNsenseError("OPNsense state file has an invalid object UUID")
@@ -188,8 +191,24 @@ def desired_rules(owner_id, options, policies=None):
     else:
         effective = _effective_policy_networks(policies)
         actions = tuple(action for action in ("allow", "block") if effective[action])
+    # Always assign ordering explicitly. Relying on OPNsense's implicit rule
+    # placement could put a KIRA block rule ahead of the permanent admin path.
     base_sequence = options.get("sequence")
-    for index, action in enumerate(actions):
+    if base_sequence is None:
+        base_sequence = 1
+    rules["admin"] = {
+        "enabled": "1",
+        "action": "pass",
+        "interface": options["interface"],
+        "direction": "in",
+        "ipprotocol": "inet",
+        "protocol": "any",
+        "source_net": options.get("management_source", options["source_network"]),
+        "destination_net": options.get("management_destination", "lanip"),
+        "descr": description_for(owner_id, "permanent LAN management access"),
+    }
+    rules["admin"]["sequence"] = str(base_sequence)
+    for index, action in enumerate(actions, start=1):
         rule = {
             "enabled": "1",
             "action": "block" if action == "block" else "pass",
@@ -201,8 +220,7 @@ def desired_rules(owner_id, options, policies=None):
             "destination_net": ALIAS_NAMES[action],
             "descr": description_for(owner_id, f"{action} IPv4 destinations"),
         }
-        if base_sequence is not None:
-            rule["sequence"] = str(base_sequence + index)
+        rule["sequence"] = str(base_sequence + index)
         rules[action] = rule
     return rules
 
@@ -372,7 +390,7 @@ class OPNsenseBackend:
         selected_alias_ids = {entry["uuid"] for action, entry in state["aliases"].items() if action in desired_alias and action in current_aliases}
         selected_rule_ids = {entry["uuid"] for action, entry in state["rules"].items() if action in desired_rule and action in current_rules}
         operations = []
-        for action in ("allow", "block"):
+        for action in desired_alias:
             desired = desired_alias.get(action)
             current = current_aliases.get(action)
             entry = state["aliases"].get(action)
@@ -381,7 +399,7 @@ class OPNsenseBackend:
             elif desired is not None and _alias_differs(current, desired):
                 operations.append({"kind": "alias", "action": action, "verb": "update", "before": current, "after": desired, "uuid": entry["uuid"]})
 
-        for action in ("allow", "block"):
+        for action in desired_rule:
             desired = desired_rule.get(action)
             current = current_rules.get(action)
             entry = state["rules"].get(action)
@@ -422,11 +440,15 @@ class OPNsenseBackend:
         label = operation["action"]
         if operation["kind"] == "alias" and operation["after"] is not None:
             label = operation["after"]["name"]
+        elif operation["kind"] == "alias" and operation["before"] is not None:
+            label = operation["before"].get("name", label)
+        elif operation["kind"] == "rule" and operation["verb"] == "delete":
+            label = operation["before"].get("descr", label)
         return f"{operation['verb'].upper()} {kind} {label}"
 
-    def plan(self, policies):
+    def plan(self, policies, now=None):
         """Return a human-readable current-vs-desired diff without API writes."""
-        policies = self._coerce_policies(policies)
+        policies = self._coerce_policies(policies, now)
         stored = self.state_store.load()
         state = copy.deepcopy(stored) if stored is not None else self.state_store.new_state()
         operations, _ = self._build_reconciliation(policies, state)
@@ -508,6 +530,10 @@ class OPNsenseBackend:
         result["active"] = True
         result["managed_aliases"] = {key: value["uuid"] for key, value in proposed["aliases"].items()}
         result["managed_rules"] = {key: value["uuid"] for key, value in proposed["rules"].items()}
+        if operations:
+            LOGGER.info("OPNsense policy sync changed: %s", ", ".join(self._operation_label(operation) for operation in operations))
+        else:
+            LOGGER.info("OPNsense policy sync made no firewall changes")
         return result
 
     def _rollback(self, applied, original, operations):
@@ -559,6 +585,7 @@ class OPNsenseBackend:
         aliases_to_delete = {}
         missing_rules = []
         missing_aliases = []
+        # The permanent admin path rule is intentionally not part of stop().
         for action in ("allow", "block"):
             entry = state["rules"].get(action)
             if not entry:
@@ -674,10 +701,7 @@ class OPNsenseBackend:
                 present_aliases += 1
             except OwnershipError as error:
                 errors.append(str(error))
-        for action in ("allow", "block"):
-            entry = state["rules"].get(action)
-            if not entry:
-                continue
+        for action, entry in state["rules"].items():
             rule = self.client.get_rule(entry["uuid"])
             if rule is None:
                 continue

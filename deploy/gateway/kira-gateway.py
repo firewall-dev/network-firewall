@@ -3,6 +3,7 @@
 import argparse
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 from datetime import datetime
 from urllib.parse import quote
 
@@ -418,33 +420,131 @@ def build_opnsense_backend(config):
 
 
 def opnsense_apply(config, action="apply"):
-    snapshot, policies = policy_snapshot(config)
+    logger = logging.getLogger("kira.gateway.opnsense.apply")
+    now = datetime.now()
+    
+    # Fetch policy with retry logic for central API outages
+    policy_source_spec = config.get("policy_source", {})
+    max_policy_retries = policy_source_spec.get("retries", 2)
+    policy_retry_backoff = policy_source_spec.get("retry_backoff", 0.25)
+    policy_retries = 0
+    snapshot = None
+    
+    while True:
+        try:
+            snapshot, policies = policy_snapshot(config, now)
+            break
+        except RuntimeError as error:
+            # Check if this is a retryable error from HttpPolicySource
+            error_msg = str(error).lower()
+            is_retryable = (
+                "could not reach policy api" in error_msg
+                or "http 5" in error_msg
+                or "connection" in error_msg
+                or "timeout" in error_msg
+            )
+            if is_retryable and policy_retries < max_policy_retries:
+                policy_retries += 1
+                wait_time = min(policy_retry_backoff * (2 ** (policy_retries - 1)), 2.0)
+                logger.warning(
+                    "Policy fetch failed (attempt %d/%d): %s; retrying in %.1fs",
+                    policy_retries, max_policy_retries, error, wait_time
+                )
+                time.sleep(wait_time)
+                now = datetime.now()  # Update time for schedule evaluation
+                continue
+            logger.error("Policy fetch failed after %d retries: %s", policy_retries, error)
+            # Write degraded status so dashboard knows about the outage
+            opnsense_section = config.get("opnsense", {})
+            status = {
+                "backend": "opnsense",
+                "available": False,
+                "active": False,
+                "degraded": True,
+                "wan_interface": config.get("wan_interface") or opnsense_section.get("wan_interface") or "OPNsense",
+                "lan_interface": config.get("interface") or opnsense_section.get("interface") or "lan",
+                "lan_address": config.get("source_network") or opnsense_section.get("source_network") or "any",
+                "errors": [f"Policy fetch failed: {error}"],
+                "last_updated": datetime.now().astimezone().isoformat(),
+            }
+            write_status_value(config, status)
+            raise
+    
+    logger.info(
+        "Starting OPNsense policy sync: %d allow, %d block networks (action=%s)",
+        len(policies["allow"]), len(policies["block"]), action
+    )
+    
     backend = build_opnsense_backend(config)
-    result = backend.apply_policy(snapshot.rules)
-    status = backend.get_status(snapshot.rules)
-    write_status_value(config, status)
-    return policies, result
+    try:
+        result = backend.apply_policy(snapshot.rules, now)
+        status = backend.get_status(snapshot.rules, now)
+        write_status_value(config, status)
+        logger.info(
+            "OPNsense policy sync completed: aliases_created=%d, aliases_updated=%d, aliases_deleted=%d, "
+            "rules_created=%d, rules_updated=%d, rules_deleted=%d",
+            result.get("aliases_created", 0), result.get("aliases_updated", 0), result.get("aliases_deleted", 0),
+            result.get("rules_created", 0), result.get("rules_updated", 0), result.get("rules_deleted", 0)
+        )
+        return policies, result
+    except Exception as error:
+        logger.error("OPNsense policy sync failed: %s", error)
+        # Write status with error for dashboard visibility
+        try:
+            status = backend.get_status(snapshot.rules, now)
+            status["errors"] = [f"Sync failed: {error}"]
+            write_status_value(config, status)
+        except Exception:
+            pass
+        raise
 
 
 def opnsense_status(config):
-    snapshot, _policies = policy_snapshot(config)
-    status = build_opnsense_backend(config).get_status(snapshot.rules)
-    write_status_value(config, status)
-    return status
+    logger = logging.getLogger("kira.gateway.opnsense.status")
+    now = datetime.now()
+    opnsense_section = config.get("opnsense", {})
+    try:
+        snapshot, _policies = policy_snapshot(config, now)
+        status = build_opnsense_backend(config).get_status(snapshot.rules, now)
+        write_status_value(config, status)
+        logger.debug("OPNsense status updated: available=%s, active=%s", status.get("available"), status.get("active"))
+        return status
+    except Exception as error:
+        logger.error("OPNsense status fetch failed: %s", error)
+        status = {
+            "backend": "opnsense",
+            "available": False,
+            "active": False,
+            "degraded": True,
+            "wan_interface": config.get("wan_interface") or opnsense_section.get("wan_interface") or "OPNsense",
+            "lan_interface": config.get("interface") or opnsense_section.get("interface") or "lan",
+            "lan_address": config.get("source_network") or opnsense_section.get("source_network") or "any",
+            "errors": [f"Status fetch failed: {error}"],
+            "last_updated": datetime.now().astimezone().isoformat(),
+        }
+        write_status_value(config, status)
+        raise
 
 
 def opnsense_stop(config):
+    logger = logging.getLogger("kira.gateway.opnsense.stop")
     backend = build_opnsense_backend(config)
+    logger.info("Stopping OPNsense backend: removing managed aliases and rules")
     result = backend.stop()
+    logger.info(
+        "OPNsense backend stopped: aliases_deleted=%d, rules_deleted=%d",
+        result.get("aliases_deleted", 0), result.get("rules_deleted", 0)
+    )
+    opnsense_section = config.get("opnsense", {})
     status = {
         "backend": "opnsense",
         "available": True,
         "active": False,
         "filter_table": False,
         "nat_table": True,
-        "wan_interface": config.get("wan_interface") or "OPNsense",
-        "lan_interface": config["interface"],
-        "lan_address": config["source_network"],
+        "wan_interface": config.get("wan_interface") or opnsense_section.get("wan_interface") or "OPNsense",
+        "lan_interface": config.get("interface") or opnsense_section.get("interface") or "lan",
+        "lan_address": config.get("source_network") or opnsense_section.get("source_network") or "any",
         "active_ip_allow_rules": 0,
         "active_ip_block_rules": 0,
         "forwarded": {"packets": 0, "bytes": 0},
@@ -483,6 +583,7 @@ def opnsense_plan(config):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("plan", "apply", "sync", "status", "stop"))
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -494,8 +595,9 @@ def main():
             raise ValueError("--dry-run is only supported with the apply action")
         if config.get("backend") == "opnsense":
             if options.action == "plan":
-                snapshot, _ = policy_snapshot(config)
-                print(build_opnsense_backend(config).plan(snapshot.rules))
+                now = datetime.now()
+                snapshot, _ = policy_snapshot(config, now)
+                print(build_opnsense_backend(config).plan(snapshot.rules, now))
                 return 0
             if options.action == "status":
                 print(json.dumps(opnsense_status(config), indent=2))
@@ -506,11 +608,12 @@ def main():
                 return 0
             if options.action == "stop":
                 opnsense_stop(config)
-                print("KIRA OPNsense firewall rules and aliases stopped and removed.")
+                print("KIRA policy rules and aliases removed; the LAN admin access rule remains active.")
                 return 0
             if options.dry_run:
-                snapshot, _ = policy_snapshot(config)
-                print(build_opnsense_backend(config).plan(snapshot.rules))
+                now = datetime.now()
+                snapshot, _ = policy_snapshot(config, now)
+                print(build_opnsense_backend(config).plan(snapshot.rules, now))
                 return 0
             opnsense_apply(config, "apply")
             print("KIRA OPNsense backend applied: managed aliases and firewall rules are active.")
