@@ -1,4 +1,5 @@
 {
+  "backend": "nftables",
   "wan_interface": "enp1s0",
   "lan_interface": "enp2s0",
   "lan_cidr": "192.168.50.0/24",

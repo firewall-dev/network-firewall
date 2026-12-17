@@ -4,6 +4,7 @@ New backends should use a non-SQLite PolicySource; this module exists only so
 existing gateway.json files that point at the old dashboard database keep
 working.  Importing it is opt-in and never required by the OPNsense backend.
 """
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 from urllib.parse import quote
@@ -29,7 +30,7 @@ class SqlitePolicySource(PolicySource):
         devices = []
         if not self.database_path.is_file():
             return PolicySnapshot(rules=(), devices=())
-        with self._connect() as db:
+        with closing(self._connect()) as db:
             try:
                 rows = db.execute(
                     "SELECT target,action,schedule_enabled,schedule_days,start_time,end_time "

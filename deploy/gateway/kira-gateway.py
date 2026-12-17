@@ -3,11 +3,15 @@
 import argparse
 import ipaddress
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
+import time
 from datetime import datetime
 from urllib.parse import quote
 
@@ -40,7 +44,6 @@ from opnsense import (
 from policy import (
     active_policies_from_snapshot,
     build_policy_source,
-    resolve_secret,
     validate_api_url,
     validate_policy_source_spec,
 )
@@ -78,42 +81,37 @@ def load_config(path):
     else:
         raise ValueError("backend must be nftables or opnsense")
     status_value = data.get("status_path", str(STATUS_FILE))
-    if not isinstance(status_value, str) or not Path(status_value).is_absolute():
+    if not isinstance(status_value, str) or (not Path(status_value).is_absolute() and not status_value.startswith(("/", "\\"))):
         raise ValueError("status_path must be an absolute path")
     config["backend"] = backend
     config["status_path"] = Path(status_value)
     return config
 
 
-def _validate_credential_reference(section, field):
-    present = [key for key in (field, f"{field}_env", f"{field}_file") if key in section]
-    if len(present) > 1:
-        raise ValueError(f"Configure only one of {field}, {field}_env, and {field}_file")
-    if field in section and not isinstance(section[field], str):
-        raise ValueError(f"opnsense.{field} must be a string")
-    if f"{field}_env" in section:
-        value = section[f"{field}_env"]
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"opnsense.{field}_env must name an environment variable")
-    if f"{field}_file" in section:
-        value = section[f"{field}_file"]
-        if not isinstance(value, str) or not Path(value).is_absolute():
-            raise ValueError(f"opnsense.{field}_file must be an absolute path")
-
-
 def _load_opnsense_config(data):
     section = data.get("opnsense")
     if not isinstance(section, dict):
         raise ValueError("opnsense must be a JSON object")
-    url = validate_api_url(section.get("url"), "opnsense.url")
-    _validate_credential_reference(section, "api_key")
-    _validate_credential_reference(section, "api_secret")
+    forbidden = {"api_key", "api_secret", "api_key_file", "api_secret_file"}.intersection(section)
+    if forbidden:
+        raise ValueError("OPNsense API key and secret must not be stored in gateway.json; use credentials_file or environment variables")
+    base_url = validate_api_url(section.get("base_url", section.get("url")), "opnsense.base_url")
+    credentials_file = section.get("credentials_file")
+    if credentials_file is not None and (not isinstance(credentials_file, str) or not Path(credentials_file).is_absolute()):
+        raise ValueError("opnsense.credentials_file must be an absolute path")
+    key_env = section.get("api_key_env", "KIRA_OPNSENSE_API_KEY")
+    secret_env = section.get("api_secret_env", "KIRA_OPNSENSE_API_SECRET")
+    for field, value in (("api_key_env", key_env), ("api_secret_env", secret_env)):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"opnsense.{field} must name an environment variable")
+    if credentials_file and (("api_key_env" in section) or ("api_secret_env" in section)):
+        raise ValueError("Configure credentials_file or environment variable references, not both")
     verify_tls = section.get("verify_tls", True)
     if not isinstance(verify_tls, bool):
         raise ValueError("opnsense.verify_tls must be a boolean")
-    ca_file = section.get("ca_file")
-    if ca_file is not None and (not isinstance(ca_file, str) or not Path(ca_file).is_absolute()):
-        raise ValueError("opnsense.ca_file must be an absolute path")
+    ca_bundle = section.get("ca_bundle", section.get("ca_file"))
+    if ca_bundle is not None and (not isinstance(ca_bundle, str) or not Path(ca_bundle).is_absolute()):
+        raise ValueError("opnsense.ca_bundle must be an absolute path")
     interface = section.get("interface", "lan")
     if not isinstance(interface, str) or not OPNSENSE_INTERFACE_RE.fullmatch(interface):
         raise ValueError("opnsense.interface must be a valid OPNsense interface name")
@@ -128,9 +126,15 @@ def _load_opnsense_config(data):
         if network.version != 4:
             raise ValueError("opnsense.source_network must be an IPv4 network")
         source_network = str(network)
-    timeout = section.get("timeout", 15)
+    timeout = section.get("timeout_seconds", section.get("timeout", 15))
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
-        raise ValueError("opnsense.timeout must be a positive number")
+        raise ValueError("opnsense.timeout_seconds must be a positive number")
+    retries = section.get("retries", 2)
+    if isinstance(retries, bool) or not isinstance(retries, int) or not 0 <= retries <= 5:
+        raise ValueError("opnsense.retries must be an integer between 0 and 5")
+    retry_backoff = section.get("retry_backoff", 0.25)
+    if isinstance(retry_backoff, bool) or not isinstance(retry_backoff, (int, float)) or retry_backoff < 0:
+        raise ValueError("opnsense.retry_backoff must be a non-negative number")
     sequence = section.get("sequence")
     if sequence is not None and (isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1):
         raise ValueError("opnsense.sequence must be a positive integer")
@@ -140,15 +144,25 @@ def _load_opnsense_config(data):
     wan_interface = section.get("wan_interface", data.get("wan_interface", "OPNsense"))
     if not isinstance(wan_interface, str) or not wan_interface.strip():
         raise ValueError("opnsense.wan_interface must be a non-empty string")
+    dhcp_backend = section.get("dhcp_backend", "dnsmasq")
+    if dhcp_backend not in ("dnsmasq", "kea", "dhcpv4"):
+        raise ValueError("opnsense.dhcp_backend must be dnsmasq, kea, or dhcpv4")
     normalized_section = dict(section)
     normalized_section.update({
-        "url": url,
+        "base_url": base_url,
         "verify_tls": verify_tls,
-        "ca_file": ca_file,
+        "ca_bundle": ca_bundle,
         "interface": interface,
         "source_network": source_network,
         "timeout": float(timeout),
+        "timeout_seconds": float(timeout),
+        "retries": retries,
+        "retry_backoff": float(retry_backoff),
+        "credentials_file": credentials_file,
+        "api_key_env": key_env,
+        "api_secret_env": secret_env,
         "sequence": sequence,
+        "dhcp_backend": dhcp_backend,
     })
     return {
         "opnsense": normalized_section,
@@ -195,7 +209,7 @@ def _load_nftables_config(data):
     if not database_path.is_absolute() and not database_value.startswith("/"):
         raise ValueError("database_path must be an absolute path")
     traffic_value = data.get("traffic_database_path", "/var/lib/kira/gateway-traffic.sqlite3")
-    if not isinstance(traffic_value, str) or not Path(traffic_value).is_absolute():
+    if not isinstance(traffic_value, str) or (not Path(traffic_value).is_absolute() and not traffic_value.startswith("/")):
         raise ValueError("traffic_database_path must be an absolute path")
     return {
         "wan_interface": wan,
@@ -346,54 +360,191 @@ def write_status(config):
     return write_status_value(config, status)
 
 
+def validate_credentials_file_mode(mode, is_posix=None):
+    """Reject credential files with any group or other permission bits."""
+    if is_posix is None:
+        is_posix = os.name == "posix"
+    permissions = stat.S_IMODE(mode)
+    if is_posix and permissions & 0o077:
+        raise ValueError("OPNsense credentials file must not be accessible to group or other users (set mode 0600)")
+
+
+def read_opnsense_credentials(section):
+    credentials_file = section.get("credentials_file")
+    if credentials_file:
+        path = Path(credentials_file)
+        try:
+            metadata = path.stat()
+            if not stat.S_ISREG(metadata.st_mode):
+                raise ValueError("OPNsense credentials_file must be a regular file")
+            validate_credentials_file_mode(metadata.st_mode)
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except OSError as error:
+            raise ValueError(f"Could not read OPNsense credentials file {path}: {error}") from error
+        except json.JSONDecodeError as error:
+            raise ValueError(f"OPNsense credentials file {path} must contain valid JSON") from error
+        if not isinstance(payload, dict):
+            raise ValueError("OPNsense credentials file must be a JSON object")
+        api_key, api_secret = payload.get("api_key"), payload.get("api_secret")
+    else:
+        api_key = os.environ.get(section.get("api_key_env", "KIRA_OPNSENSE_API_KEY"))
+        api_secret = os.environ.get(section.get("api_secret_env", "KIRA_OPNSENSE_API_SECRET"))
+    if not isinstance(api_key, str) or not api_key.strip() or not isinstance(api_secret, str) or not api_secret.strip():
+        raise ValueError("OPNsense API key and secret are required in the configured credentials file or environment variables")
+    return api_key.strip(), api_secret.strip()
+
+
 def build_opnsense_backend(config):
     section = config["opnsense"]
-    api_key = resolve_secret(section, "api_key", "KIRA_OPNSENSE_API_KEY")
-    api_secret = resolve_secret(section, "api_secret", "KIRA_OPNSENSE_API_SECRET")
+    api_key, api_secret = read_opnsense_credentials(section)
     client = OPNsenseClient(
-        section["url"],
+        section["base_url"],
         api_key,
         api_secret,
         timeout=section["timeout"],
+        retries=section["retries"],
+        backoff=section["retry_backoff"],
         verify_tls=section["verify_tls"],
-        ca_file=section.get("ca_file"),
+        ca_bundle=section.get("ca_bundle"),
     )
-    state_store = StateStore(config["state_path"], section["url"])
+    state_store = StateStore(config["state_path"], section["base_url"])
     options = {
         "interface": config["interface"],
         "source_network": config["source_network"],
         "sequence": config.get("sequence"),
         "wan_interface": config.get("wan_interface"),
+        "wan_gateway": section.get("wan_gateway"),
+        "dhcp_backend": section.get("dhcp_backend", "dnsmasq"),
     }
     return OPNsenseBackend(client, state_store, options)
 
 
 def opnsense_apply(config, action="apply"):
-    snapshot, policies = policy_snapshot(config)
+    logger = logging.getLogger("kira.gateway.opnsense.apply")
+    now = datetime.now()
+    
+    # Fetch policy with retry logic for central API outages
+    policy_source_spec = config.get("policy_source", {})
+    max_policy_retries = policy_source_spec.get("retries", 2)
+    policy_retry_backoff = policy_source_spec.get("retry_backoff", 0.25)
+    policy_retries = 0
+    snapshot = None
+    
+    while True:
+        try:
+            snapshot, policies = policy_snapshot(config, now)
+            break
+        except RuntimeError as error:
+            # Check if this is a retryable error from HttpPolicySource
+            error_msg = str(error).lower()
+            is_retryable = (
+                "could not reach policy api" in error_msg
+                or "http 5" in error_msg
+                or "connection" in error_msg
+                or "timeout" in error_msg
+            )
+            if is_retryable and policy_retries < max_policy_retries:
+                policy_retries += 1
+                wait_time = min(policy_retry_backoff * (2 ** (policy_retries - 1)), 2.0)
+                logger.warning(
+                    "Policy fetch failed (attempt %d/%d): %s; retrying in %.1fs",
+                    policy_retries, max_policy_retries, error, wait_time
+                )
+                time.sleep(wait_time)
+                now = datetime.now()  # Update time for schedule evaluation
+                continue
+            logger.error("Policy fetch failed after %d retries: %s", policy_retries, error)
+            # Write degraded status so dashboard knows about the outage
+            opnsense_section = config.get("opnsense", {})
+            status = {
+                "backend": "opnsense",
+                "available": False,
+                "active": False,
+                "degraded": True,
+                "wan_interface": config.get("wan_interface") or opnsense_section.get("wan_interface") or "OPNsense",
+                "lan_interface": config.get("interface") or opnsense_section.get("interface") or "lan",
+                "lan_address": config.get("source_network") or opnsense_section.get("source_network") or "any",
+                "errors": [f"Policy fetch failed: {error}"],
+                "last_updated": datetime.now().astimezone().isoformat(),
+            }
+            write_status_value(config, status)
+            raise
+    
+    logger.info(
+        "Starting OPNsense policy sync: %d allow, %d block networks (action=%s)",
+        len(policies["allow"]), len(policies["block"]), action
+    )
+    
     backend = build_opnsense_backend(config)
-    result = backend.sync(policies)
-    status = backend.status_after_sync(policies, result)
-    write_status_value(config, status)
-    return policies, result
+    try:
+        result = backend.apply_policy(snapshot.rules, now)
+        status = backend.get_status(snapshot.rules, now)
+        write_status_value(config, status)
+        logger.info(
+            "OPNsense policy sync completed: aliases_created=%d, aliases_updated=%d, aliases_deleted=%d, "
+            "rules_created=%d, rules_updated=%d, rules_deleted=%d",
+            result.get("aliases_created", 0), result.get("aliases_updated", 0), result.get("aliases_deleted", 0),
+            result.get("rules_created", 0), result.get("rules_updated", 0), result.get("rules_deleted", 0)
+        )
+        return policies, result
+    except Exception as error:
+        logger.error("OPNsense policy sync failed: %s", error)
+        # Write status with error for dashboard visibility
+        try:
+            status = backend.get_status(snapshot.rules, now)
+            status["errors"] = [f"Sync failed: {error}"]
+            write_status_value(config, status)
+        except Exception:
+            pass
+        raise
 
 
 def opnsense_status(config):
-    snapshot, policies = policy_snapshot(config)
-    return build_opnsense_backend(config).status(policies)
+    logger = logging.getLogger("kira.gateway.opnsense.status")
+    now = datetime.now()
+    opnsense_section = config.get("opnsense", {})
+    try:
+        snapshot, _policies = policy_snapshot(config, now)
+        status = build_opnsense_backend(config).get_status(snapshot.rules, now)
+        write_status_value(config, status)
+        logger.debug("OPNsense status updated: available=%s, active=%s", status.get("available"), status.get("active"))
+        return status
+    except Exception as error:
+        logger.error("OPNsense status fetch failed: %s", error)
+        status = {
+            "backend": "opnsense",
+            "available": False,
+            "active": False,
+            "degraded": True,
+            "wan_interface": config.get("wan_interface") or opnsense_section.get("wan_interface") or "OPNsense",
+            "lan_interface": config.get("interface") or opnsense_section.get("interface") or "lan",
+            "lan_address": config.get("source_network") or opnsense_section.get("source_network") or "any",
+            "errors": [f"Status fetch failed: {error}"],
+            "last_updated": datetime.now().astimezone().isoformat(),
+        }
+        write_status_value(config, status)
+        raise
 
 
 def opnsense_stop(config):
+    logger = logging.getLogger("kira.gateway.opnsense.stop")
     backend = build_opnsense_backend(config)
+    logger.info("Stopping OPNsense backend: removing managed aliases and rules")
     result = backend.stop()
+    logger.info(
+        "OPNsense backend stopped: aliases_deleted=%d, rules_deleted=%d",
+        result.get("aliases_deleted", 0), result.get("rules_deleted", 0)
+    )
+    opnsense_section = config.get("opnsense", {})
     status = {
         "backend": "opnsense",
         "available": True,
         "active": False,
         "filter_table": False,
         "nat_table": True,
-        "wan_interface": config.get("wan_interface") or "OPNsense",
-        "lan_interface": config["interface"],
-        "lan_address": config["source_network"],
+        "wan_interface": config.get("wan_interface") or opnsense_section.get("wan_interface") or "OPNsense",
+        "lan_interface": config.get("interface") or opnsense_section.get("interface") or "lan",
+        "lan_address": config.get("source_network") or opnsense_section.get("source_network") or "any",
         "active_ip_allow_rules": 0,
         "active_ip_block_rules": 0,
         "forwarded": {"packets": 0, "bytes": 0},
@@ -410,12 +561,13 @@ def opnsense_stop(config):
 def opnsense_plan(config):
     snapshot, policies = policy_snapshot(config)
     section = config["opnsense"]
-    store = StateStore(config["state_path"], section["url"])
+    base_url = section.get("base_url", section.get("url"))
+    store = StateStore(config["state_path"], base_url)
     state = store.load()
     owner_id = state["owner_id"] if state else "assigned-on-apply"
     return {
         "backend": "opnsense",
-        "url": section["url"],
+        "base_url": base_url,
         "interface": config["interface"],
         "source_network": config["source_network"],
         "state_path": str(config["state_path"]),
@@ -424,22 +576,28 @@ def opnsense_plan(config):
             "interface": config["interface"],
             "source_network": config["source_network"],
             "sequence": config.get("sequence"),
-        }),
+        }, policies),
         "active_ip_allow_networks": len(policies["allow"]),
         "active_ip_block_networks": len(policies["block"]),
     }
 
 
 def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("plan", "apply", "sync", "status", "stop"))
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--dry-run", action="store_true", help="show the apply plan without changing the gateway")
     options = parser.parse_args()
     try:
         config = load_config(options.config)
+        if options.dry_run and options.action != "apply":
+            raise ValueError("--dry-run is only supported with the apply action")
         if config.get("backend") == "opnsense":
             if options.action == "plan":
-                print(json.dumps(opnsense_plan(config), indent=2))
+                now = datetime.now()
+                snapshot, _ = policy_snapshot(config, now)
+                print(build_opnsense_backend(config).plan(snapshot.rules, now))
                 return 0
             if options.action == "status":
                 print(json.dumps(opnsense_status(config), indent=2))
@@ -450,13 +608,22 @@ def main():
                 return 0
             if options.action == "stop":
                 opnsense_stop(config)
-                print("KIRA OPNsense firewall rules and aliases stopped and removed.")
+                print("KIRA policy rules and aliases removed; the LAN admin access rule remains active.")
+                return 0
+            if options.dry_run:
+                now = datetime.now()
+                snapshot, _ = policy_snapshot(config, now)
+                print(build_opnsense_backend(config).plan(snapshot.rules, now))
                 return 0
             opnsense_apply(config, "apply")
             print("KIRA OPNsense backend applied: managed aliases and firewall rules are active.")
             return 0
         if options.action == "plan":
             rules, now, devices = _nftables_context(config)
+            print(_nftables_backend(config).plan(rules, now), end="")
+            return 0
+        if options.dry_run:
+            rules, now, _devices = _nftables_context(config)
             print(_nftables_backend(config).plan(rules, now), end="")
             return 0
         if options.action == "status":

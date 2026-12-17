@@ -5,30 +5,36 @@ Ownership is proven two ways: UUIDs are recorded in a state file on the agent
 host, and every object created carries a marker with this agent's random owner
 id.  Foreign objects are never adopted, overwritten, or deleted.
 """
-import base64
 from datetime import datetime
+import copy
+import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
-import ssl
+import re
 import tempfile
+import time
 import uuid as uuid_module
-from urllib.error import HTTPError, URLError
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+
+from opnsense_client import OPNsenseClient, OPNsenseAPIError as OPNsenseError
+from policy import active_policies_from_rules
+
 
 OWNER_MARKER = "KIRA managed"
 ALIAS_NAMES = {"allow": "KIRA_ALLOW_V4", "block": "KIRA_BLOCK_V4"}
 STATE_VERSION = 1
-MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-
-
-class OPNsenseError(RuntimeError):
-    """Raised when OPNsense configuration or API communication fails."""
+LOGGER = logging.getLogger("kira.gateway.opnsense")
+MAX_LEASES = 1000
+MAC_RE = re.compile(r"^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$")
 
 
 class OwnershipError(OPNsenseError):
     """Raised when an OPNsense object is not owned by this KIRA agent."""
+
+
+class ReconciliationError(OPNsenseError):
+    """A policy change failed and includes the outcome of its rollback."""
 
 
 def owner_marker(owner_id):
@@ -40,248 +46,29 @@ def description_for(owner_id, text):
     return description[:255]
 
 
-def _is_owned(description, owner_id):
-    return isinstance(description, str) and description.startswith(owner_marker(owner_id))
-
-
-def _ssl_context(verify_tls=True, ca_file=None):
-    if not verify_tls:
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        return context
-    return ssl.create_default_context(cafile=str(ca_file) if ca_file else None)
-
-
 def _normalize_enabled(value):
     if isinstance(value, bool):
         return "1" if value else "0"
     if isinstance(value, (int, float)):
         return "1" if value else "0"
-    text = str(value).strip().lower()
-    return "1" if text in ("1", "true", "yes", "on") else "0"
+    return "1" if str(value).strip().lower() in ("1", "true", "yes", "on") else "0"
 
 
 def _normalize_lines(value):
     if value is None:
         return ()
-    if isinstance(value, (list, tuple)):
-        items = value
-    else:
-        items = str(value).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    items = value if isinstance(value, (list, tuple)) else str(value).replace("\r\n", "\n").replace("\r", "\n").split("\n")
     return tuple(sorted(str(item).strip() for item in items if str(item).strip()))
 
 
 def _normalize_scalar(value):
     if isinstance(value, (list, tuple)):
-        if len(value) == 1:
-            return str(value[0])
-        return ",".join(str(item) for item in value)
+        return str(value[0]) if len(value) == 1 else ",".join(str(item) for item in value)
     return str(value)
 
 
-class OPNsenseClient:
-    """Small stdlib-only client for the OPNsense core firewall APIs."""
-
-    def __init__(self, base_url, api_key, api_secret, timeout=15, verify_tls=True, ca_file=None):
-        if not isinstance(base_url, str) or not base_url.strip():
-            raise ValueError("OPNsense URL is required")
-        if not isinstance(api_key, str) or not api_key.strip() or not isinstance(api_secret, str) or not api_secret.strip():
-            raise ValueError("OPNsense API key and secret are required")
-        self.base_url = base_url.strip().rstrip("/")
-        self._api_key = api_key.strip()
-        self._api_secret = api_secret.strip()
-        self.timeout = timeout
-        self.verify_tls = verify_tls
-        self.ca_file = ca_file
-        self._auth = base64.b64encode(f"{self._api_key}:{self._api_secret}".encode()).decode("ascii")
-        self._ssl_context = _ssl_context(verify_tls, ca_file)
-
-    def __repr__(self):
-        return f"OPNsenseClient(base_url={self.base_url!r}, verify_tls={self.verify_tls!r})"
-
-    def _request(self, method, path, payload=None):
-        if not isinstance(path, str) or not path.startswith("/"):
-            raise ValueError("OPNsense API path must start with /")
-        url = self.base_url + path
-        data = None
-        headers = {
-            "Authorization": f"Basic {self._auth}",
-            "Accept": "application/json",
-            "User-Agent": "KIRA-gateway/1.0",
-        }
-        if payload is not None:
-            data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        request = Request(url, data=data, headers=headers, method=method)
-        try:
-            with urlopen(request, timeout=self.timeout, context=self._ssl_context) as response:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-        except HTTPError as error:
-            message = self._error_detail(error)
-            raise OPNsenseError(f"OPNsense API returned HTTP {error.code} for {method} {path}: {message}") from error
-        except (URLError, TimeoutError, OSError) as error:
-            raise OPNsenseError(f"Could not reach OPNsense API at {self.base_url}: {error}") from error
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise OPNsenseError("OPNsense API response is too large")
-        if not raw.strip():
-            return {}
-        try:
-            result = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise OPNsenseError(f"OPNsense API returned invalid JSON for {method} {path}") from error
-        self._check_response(result, path)
-        return result
-
-    @staticmethod
-    def _error_detail(error):
-        try:
-            body = error.read(2048)
-        except Exception:
-            return "request failed"
-        if not body:
-            return "request failed"
-        try:
-            parsed = json.loads(body.decode("utf-8"))
-            if isinstance(parsed, dict):
-                for key in ("errorMessage", "error", "message", "status"):
-                    value = parsed.get(key)
-                    if isinstance(value, str) and value.strip():
-                        return value.strip()[:300]
-                validations = parsed.get("validations")
-                if validations:
-                    return json.dumps(validations, sort_keys=True)[:300]
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            pass
-        return body.decode("utf-8", "replace").strip()[:300] or "request failed"
-
-    @staticmethod
-    def _check_response(result, path):
-        if not isinstance(result, dict):
-            return
-        result_value = result.get("result")
-        if isinstance(result_value, str) and result_value.strip().lower() in ("failed", "error"):
-            detail = result.get("validations") or result.get("errorMessage") or result.get("error") or "validation failed"
-            raise OPNsenseError(f"OPNsense rejected change for {path}: {str(detail)[:300]}")
-        if isinstance(result.get("validations"), dict) and result["validations"]:
-            raise OPNsenseError(f"OPNsense rejected change for {path}: {str(result['validations'])[:300]}")
-        status = result.get("status")
-        if isinstance(status, str) and status.strip().lower() in ("failed", "error"):
-            raise OPNsenseError(f"OPNsense reported failure for {path}: {status[:100]}")
-        error_value = result.get("error")
-        if isinstance(error_value, str) and error_value.strip() and result.get("status") != "ok":
-            raise OPNsenseError(f"OPNsense reported an error for {path}: {error_value[:300]}")
-
-    @staticmethod
-    def _extract_uuid(result, path):
-        if isinstance(result, dict):
-            value = result.get("uuid")
-            if not value and isinstance(result.get("result"), dict):
-                value = result["result"].get("uuid")
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        raise OPNsenseError(f"OPNsense did not return a UUID for {path}")
-
-    @staticmethod
-    def _unwrap(result, key):
-        if isinstance(result, dict) and isinstance(result.get(key), dict):
-            return result[key]
-        if isinstance(result, dict) and "uuid" in result and "name" not in result:
-            nested = result.get(key)
-            if isinstance(nested, dict):
-                return nested
-        return result if isinstance(result, dict) else {}
-
-    def _search(self, path):
-        rows = []
-        seen_uuids = set()
-        current = 1
-        row_count = 200
-        while True:
-            suffix = "" if current == 1 else f"?current={current}&rowCount={row_count}"
-            result = self._request("GET", path + suffix)
-            if isinstance(result, list):
-                page = result
-                total = len(page)
-            elif isinstance(result, dict):
-                page = result.get("rows")
-                if not isinstance(page, list):
-                    raise OPNsenseError(f"OPNsense returned an invalid list for {path}")
-                total = result.get("total")
-                total = int(total) if isinstance(total, (int, float, str)) and str(total).isdigit() else len(page)
-            else:
-                raise OPNsenseError(f"OPNsense returned an invalid list for {path}")
-            added = 0
-            for row in page:
-                if not isinstance(row, dict):
-                    continue
-                identity = row.get("uuid")
-                if isinstance(identity, str) and identity:
-                    if identity in seen_uuids:
-                        continue
-                    seen_uuids.add(identity)
-                normalized = dict(row)
-                if "description" not in normalized and "descr" in normalized:
-                    normalized["description"] = normalized["descr"]
-                rows.append(normalized)
-                added += 1
-            if not page or not added or len(rows) >= total or current >= 1000:
-                break
-            current += 1
-            row_count = max(200, total if total <= 5000 else 200)
-        return rows
-
-    def search_aliases(self):
-        return self._search("/api/firewall/alias/searchItem")
-
-    def get_alias(self, object_uuid):
-        try:
-            result = self._request("GET", f"/api/firewall/alias/getItem/{quote(str(object_uuid), safe='')}")
-        except OPNsenseError as error:
-            if "HTTP 404" in str(error):
-                return None
-            raise
-        alias = self._unwrap(result, "alias")
-        return alias if alias else None
-
-    def add_alias(self, alias):
-        result = self._request("POST", "/api/firewall/alias/addItem", {"alias": alias})
-        return self._extract_uuid(result, "/api/firewall/alias/addItem")
-
-    def set_alias(self, object_uuid, alias):
-        return self._request("POST", f"/api/firewall/alias/setItem/{quote(str(object_uuid), safe='')}", {"alias": alias})
-
-    def del_alias(self, object_uuid):
-        return self._request("POST", f"/api/firewall/alias/delItem/{quote(str(object_uuid), safe='')}", {})
-
-    def reconfigure_aliases(self):
-        return self._request("POST", "/api/firewall/alias/reconfigure", {})
-
-    def search_rules(self):
-        return self._search("/api/firewall/filter/searchRule")
-
-    def get_rule(self, object_uuid):
-        try:
-            result = self._request("GET", f"/api/firewall/filter/getRule/{quote(str(object_uuid), safe='')}")
-        except OPNsenseError as error:
-            if "HTTP 404" in str(error):
-                return None
-            raise
-        rule = self._unwrap(result, "rule")
-        return rule if rule else None
-
-    def add_rule(self, rule):
-        result = self._request("POST", "/api/firewall/filter/addRule", {"rule": rule})
-        return self._extract_uuid(result, "/api/firewall/filter/addRule")
-
-    def set_rule(self, object_uuid, rule):
-        return self._request("POST", f"/api/firewall/filter/setRule/{quote(str(object_uuid), safe='')}", {"rule": rule})
-
-    def del_rule(self, object_uuid):
-        return self._request("POST", f"/api/firewall/filter/delRule/{quote(str(object_uuid), safe='')}", {})
-
-    def apply_filter(self):
-        return self._request("POST", "/api/firewall/filter/apply", {})
+def _is_owned(description, owner_id):
+    return isinstance(description, str) and description.startswith(owner_marker(owner_id))
 
 
 class StateStore:
@@ -326,7 +113,8 @@ class StateStore:
             if not isinstance(entries, dict):
                 raise OPNsenseError("OPNsense state file is missing managed object UUIDs")
             for key, entry in entries.items():
-                if key not in ("allow", "block") or not isinstance(entry, dict):
+                allowed_keys = ("allow", "block", "admin") if section == "rules" else ("allow", "block")
+                if key not in allowed_keys or not isinstance(entry, dict):
                     raise OPNsenseError("OPNsense state file has an invalid object entry")
                 if not isinstance(entry.get("uuid"), str) or not entry["uuid"].strip():
                     raise OPNsenseError("OPNsense state file has an invalid object UUID")
@@ -355,21 +143,72 @@ class StateStore:
 
 def desired_aliases(owner_id, policies):
     aliases = {}
+    effective = _effective_policy_networks(policies)
     for action in ("allow", "block"):
+        if not effective[action]:
+            continue
         aliases[action] = {
             "name": ALIAS_NAMES[action],
             "type": "network",
-            "content": "\n".join(str(network) for network in policies[action]),
+            "content": "\n".join(str(network) for network in effective[action]),
             "description": description_for(owner_id, f"{action} IPv4 destinations"),
             "enabled": "1",
         }
     return aliases
 
 
-def desired_rules(owner_id, options):
+def _effective_policy_networks(policies):
+    def ipv4(values):
+        networks = (ipaddress.ip_network(value, strict=False) for value in values)
+        return list(ipaddress.collapse_addresses(network for network in networks if network.version == 4))
+
+    allow = ipv4(policies.get("allow", ()))
+    block = ipv4(policies.get("block", ()))
+    effective_block = []
+    for network in block:
+        fragments = [network]
+        for allowed in allow:
+            next_fragments = []
+            for fragment in fragments:
+                if allowed.supernet_of(fragment) or allowed == fragment:
+                    continue
+                if fragment.supernet_of(allowed):
+                    next_fragments.extend(fragment.address_exclude(allowed))
+                else:
+                    next_fragments.append(fragment)
+            fragments = next_fragments
+        effective_block.extend(fragments)
+    return {
+        "allow": sorted(allow, key=lambda item: (int(item.network_address), item.prefixlen)),
+        "block": sorted(ipaddress.collapse_addresses(effective_block), key=lambda item: (int(item.network_address), item.prefixlen)),
+    }
+
+
+def desired_rules(owner_id, options, policies=None):
     rules = {}
+    if policies is None:
+        actions = ("allow", "block")
+    else:
+        effective = _effective_policy_networks(policies)
+        actions = tuple(action for action in ("allow", "block") if effective[action])
+    # Always assign ordering explicitly. Relying on OPNsense's implicit rule
+    # placement could put a KIRA block rule ahead of the permanent admin path.
     base_sequence = options.get("sequence")
-    for index, action in enumerate(("block", "allow")):
+    if base_sequence is None:
+        base_sequence = 1
+    rules["admin"] = {
+        "enabled": "1",
+        "action": "pass",
+        "interface": options["interface"],
+        "direction": "in",
+        "ipprotocol": "inet",
+        "protocol": "any",
+        "source_net": options.get("management_source", options["source_network"]),
+        "destination_net": options.get("management_destination", "lanip"),
+        "descr": description_for(owner_id, "permanent LAN management access"),
+    }
+    rules["admin"]["sequence"] = str(base_sequence)
+    for index, action in enumerate(actions, start=1):
         rule = {
             "enabled": "1",
             "action": "block" if action == "block" else "pass",
@@ -381,8 +220,7 @@ def desired_rules(owner_id, options):
             "destination_net": ALIAS_NAMES[action],
             "descr": description_for(owner_id, f"{action} IPv4 destinations"),
         }
-        if base_sequence is not None:
-            rule["sequence"] = str(base_sequence + index)
+        rule["sequence"] = str(base_sequence + index)
         rules[action] = rule
     return rules
 
@@ -453,121 +291,287 @@ class OPNsenseBackend:
             state = self.state_store.new_state()
         return state
 
+    @staticmethod
+    def _coerce_policies(value, now=None):
+        if isinstance(value, dict) and "allow" in value and "block" in value:
+            return _effective_policy_networks(value)
+        return _effective_policy_networks(active_policies_from_rules(value, now))
+
+    @staticmethod
+    def _row_marker(row, kind):
+        key = "description" if kind == "alias" else "descr"
+        return row.get(key) or row.get("description") or row.get("descr")
+
+    @staticmethod
+    def _entry(kind, object_uuid, value):
+        label = value.get("name") if kind == "alias" else value.get("descr")
+        return {"uuid": object_uuid, "name": str(label or "")}
+
+    def _build_reconciliation(self, policies, state):
+        """Read current objects and return a deterministic, write-free diff."""
+        owner_id = state["owner_id"]
+        desired_alias = desired_aliases(owner_id, policies)
+        desired_rule = desired_rules(owner_id, self.options, policies)
+        alias_rows = self.client.search_aliases()
+        rule_rows = self.client.search_rules()
+        alias_by_uuid = {row.get("uuid"): row for row in alias_rows if isinstance(row, dict) and row.get("uuid")}
+        rule_by_uuid = {row.get("uuid"): row for row in rule_rows if isinstance(row, dict) and row.get("uuid")}
+        current_aliases = {}
+        current_rules = {}
+
+        # A state-file UUID is never trusted on its own. Re-read every tracked
+        # object and verify the marker before it can be changed or removed.
+        for action, entry in list(state["aliases"].items()):
+            current = self.client.get_alias(entry["uuid"])
+            if current is None:
+                state["aliases"].pop(action)
+                continue
+            _verify_owned_alias(current, owner_id)
+            current_aliases[action] = current
+            alias_by_uuid[entry["uuid"]] = current
+        for action, entry in list(state["rules"].items()):
+            current = self.client.get_rule(entry["uuid"])
+            if current is None:
+                state["rules"].pop(action)
+                continue
+            _verify_owned_rule(current, owner_id)
+            current_rules[action] = current
+            rule_by_uuid[entry["uuid"]] = current
+
+        owned_alias_rows = {
+            object_uuid: row for object_uuid, row in alias_by_uuid.items()
+            if _is_owned(self._row_marker(row, "alias"), owner_id)
+        }
+        owned_rule_rows = {
+            object_uuid: row for object_uuid, row in rule_by_uuid.items()
+            if _is_owned(self._row_marker(row, "rule"), owner_id)
+        }
+
+        # Adopt an already-created, correctly marked object if the local ledger
+        # missed its UUID (for example, after interruption while saving state).
+        for action, desired in desired_alias.items():
+            if action in current_aliases:
+                continue
+            matches = sorted(
+                (row for row in owned_alias_rows.values() if row.get("name") == desired["name"]),
+                key=lambda row: row["uuid"],
+            )
+            if matches:
+                row = matches[0]
+                current = self.client.get_alias(row["uuid"]) or row
+                _verify_owned_alias(current, owner_id)
+                current_aliases[action] = current
+                state["aliases"][action] = self._entry("alias", row["uuid"], current)
+            else:
+                conflict = next((row for row in alias_by_uuid.values() if row.get("name") == desired["name"]), None)
+                if conflict is not None:
+                    raise OwnershipError(
+                        f"OPNsense alias {desired['name']!r} already exists without this agent's ownership marker; refusing to change it"
+                    )
+
+        for action, desired in desired_rule.items():
+            if action in current_rules:
+                continue
+            matches = sorted(
+                (row for row in owned_rule_rows.values() if row.get("descr") == desired["descr"]),
+                key=lambda row: row["uuid"],
+            )
+            if matches:
+                row = matches[0]
+                current = self.client.get_rule(row["uuid"]) or row
+                _verify_owned_rule(current, owner_id)
+                current_rules[action] = current
+                state["rules"][action] = self._entry("rule", row["uuid"], current)
+            else:
+                conflict = next((row for row in rule_by_uuid.values() if row.get("descr") == desired["descr"]), None)
+                if conflict is not None:
+                    raise OwnershipError("An OPNsense filter rule conflicts with a KIRA-managed rule name; refusing to change it")
+
+        selected_alias_ids = {entry["uuid"] for action, entry in state["aliases"].items() if action in desired_alias and action in current_aliases}
+        selected_rule_ids = {entry["uuid"] for action, entry in state["rules"].items() if action in desired_rule and action in current_rules}
+        operations = []
+        for action in desired_alias:
+            desired = desired_alias.get(action)
+            current = current_aliases.get(action)
+            entry = state["aliases"].get(action)
+            if desired is not None and current is None:
+                operations.append({"kind": "alias", "action": action, "verb": "create", "before": None, "after": desired, "uuid": None})
+            elif desired is not None and _alias_differs(current, desired):
+                operations.append({"kind": "alias", "action": action, "verb": "update", "before": current, "after": desired, "uuid": entry["uuid"]})
+
+        for action in desired_rule:
+            desired = desired_rule.get(action)
+            current = current_rules.get(action)
+            entry = state["rules"].get(action)
+            if desired is not None and current is None:
+                operations.append({"kind": "rule", "action": action, "verb": "create", "before": None, "after": desired, "uuid": None})
+            elif desired is not None and _rule_differs(current, desired):
+                operations.append({"kind": "rule", "action": action, "verb": "update", "before": current, "after": desired, "uuid": entry["uuid"]})
+
+        # Delete filter rules before aliases because OPNsense refuses to remove
+        # aliases that remain referenced by a firewall rule.
+        for object_uuid, row in owned_rule_rows.items():
+            if object_uuid not in selected_rule_ids:
+                current = self.client.get_rule(object_uuid) or row
+                _verify_owned_rule(current, owner_id)
+                operations.append({"kind": "rule", "action": "obsolete", "verb": "delete", "before": current, "after": None, "uuid": object_uuid})
+        for object_uuid, row in owned_alias_rows.items():
+            if object_uuid not in selected_alias_ids:
+                current = self.client.get_alias(object_uuid) or row
+                _verify_owned_alias(current, owner_id)
+                operations.append({"kind": "alias", "action": "obsolete", "verb": "delete", "before": current, "after": None, "uuid": object_uuid})
+
+        target_state = copy.deepcopy(state)
+        target_state["aliases"] = {
+            action: self._entry("alias", state["aliases"][action]["uuid"], desired)
+            for action, desired in desired_alias.items()
+            if action in state["aliases"]
+        }
+        target_state["rules"] = {
+            action: self._entry("rule", state["rules"][action]["uuid"], desired)
+            for action, desired in desired_rule.items()
+            if action in state["rules"]
+        }
+        return operations, target_state
+
+    @staticmethod
+    def _operation_label(operation):
+        kind = "firewall rule" if operation["kind"] == "rule" else "alias"
+        label = operation["action"]
+        if operation["kind"] == "alias" and operation["after"] is not None:
+            label = operation["after"]["name"]
+        elif operation["kind"] == "alias" and operation["before"] is not None:
+            label = operation["before"].get("name", label)
+        elif operation["kind"] == "rule" and operation["verb"] == "delete":
+            label = operation["before"].get("descr", label)
+        return f"{operation['verb'].upper()} {kind} {label}"
+
+    def plan(self, policies, now=None):
+        """Return a human-readable current-vs-desired diff without API writes."""
+        policies = self._coerce_policies(policies, now)
+        stored = self.state_store.load()
+        state = copy.deepcopy(stored) if stored is not None else self.state_store.new_state()
+        operations, _ = self._build_reconciliation(policies, state)
+        if not operations:
+            return "No OPNsense changes required."
+        return "OPNsense policy plan:\n" + "\n".join(f"- {self._operation_label(operation)}" for operation in operations)
+
+    def apply_policy(self, rules, now=None):
+        """Evaluate schedules and reconcile the active IPv4 policy set."""
+        return self.sync(self._coerce_policies(rules, now))
+
     def apply(self, policies):
         return self.sync(policies)
 
     def sync(self, policies):
-        state = self._load_or_create_state()
-        owner_id = state["owner_id"]
-        aliases = desired_aliases(owner_id, policies)
-        rules = desired_rules(owner_id, self.options)
+        policies = self._coerce_policies(policies)
+        original = self.state_store.load()
+        state = copy.deepcopy(original) if original is not None else self.state_store.new_state()
+        operations, proposed = self._build_reconciliation(policies, state)
+        pending_alias = bool(state.get("pending_alias_reconfigure"))
+        pending_filter = bool(state.get("pending_filter_apply"))
+        result = {"aliases_created": 0, "aliases_updated": 0, "aliases_deleted": 0,
+                  "rules_created": 0, "rules_updated": 0, "rules_deleted": 0}
+        applied = []
+        commit_kinds = {operation["kind"] for operation in operations}
+        if pending_alias:
+            commit_kinds.add("alias")
+        if pending_filter:
+            commit_kinds.add("rule")
 
-        # Preflight: verify every tracked object still exists and is ours before
-        # making any change.  A foreign object must block all writes.
-        existing_aliases = {}
-        existing_rules = {}
-        missing_entries = False
-        for action in ("allow", "block"):
-            entry = state["aliases"].get(action)
-            if not entry:
-                continue
-            current = self.client.get_alias(entry["uuid"])
-            if current is None:
-                state["aliases"].pop(action)
-                missing_entries = True
-                continue
-            _verify_owned_alias(current, owner_id)
-            existing_aliases[action] = current
-        for action in ("allow", "block"):
-            entry = state["rules"].get(action)
-            if not entry:
-                continue
-            current = self.client.get_rule(entry["uuid"])
-            if current is None:
-                state["rules"].pop(action)
-                missing_entries = True
-                continue
-            _verify_owned_rule(current, owner_id)
-            existing_rules[action] = current
+        try:
+            for operation in operations:
+                kind, verb, action = operation["kind"], operation["verb"], operation["action"]
+                if kind == "alias":
+                    if verb == "create":
+                        object_uuid = self.client.add_alias(operation["after"])
+                        operation["uuid"] = object_uuid
+                        proposed["aliases"][action] = self._entry("alias", object_uuid, operation["after"])
+                    elif verb == "update":
+                        self.client.set_alias(operation["uuid"], operation["after"])
+                        proposed["aliases"][action] = self._entry("alias", operation["uuid"], operation["after"])
+                    else:
+                        self.client.del_alias(operation["uuid"])
+                else:
+                    if verb == "create":
+                        object_uuid = self.client.add_rule(operation["after"])
+                        operation["uuid"] = object_uuid
+                        proposed["rules"][action] = self._entry("rule", object_uuid, operation["after"])
+                    elif verb == "update":
+                        self.client.set_rule(operation["uuid"], operation["after"])
+                        proposed["rules"][action] = self._entry("rule", operation["uuid"], operation["after"])
+                    else:
+                        self.client.del_rule(operation["uuid"])
+                applied.append(operation)
+                plural = "aliases" if kind == "alias" else "rules"
+                result[f"{plural}_{'created' if verb == 'create' else 'updated' if verb == 'update' else 'deleted'}"] += 1
 
-        # Check alias names against foreign objects before creating anything.
-        listed_aliases = self.client.search_aliases()
-        names_to_uuids = {}
-        for row in listed_aliases:
-            if isinstance(row, dict) and isinstance(row.get("name"), str):
-                names_to_uuids[row["name"]] = row.get("uuid")
-        tracked_uuids = {entry["uuid"] for entry in state["aliases"].values()}
-        for action in ("allow", "block"):
-            if action in existing_aliases:
-                continue
-            wanted_name = aliases[action]["name"]
-            conflict = names_to_uuids.get(wanted_name)
-            if conflict and conflict not in tracked_uuids:
-                raise OwnershipError(
-                    f"OPNsense alias {wanted_name!r} already exists and was not created by this KIRA agent; refusing to overwrite it"
-                )
-
-        result = {
-            "aliases_created": 0,
-            "aliases_updated": 0,
-            "rules_created": 0,
-            "rules_updated": 0,
-            "aliases_deleted": 0,
-            "rules_deleted": 0,
-        }
-        if missing_entries:
-            self.state_store.save(state)
-
-        alias_changed = False
-        for action in ("allow", "block"):
-            desired = aliases[action]
-            entry = state["aliases"].get(action)
-            if entry and action in existing_aliases:
-                if _alias_differs(existing_aliases[action], desired):
-                    state["pending_alias_reconfigure"] = True
-                    self.state_store.save(state)
-                    self.client.set_alias(entry["uuid"], desired)
-                    result["aliases_updated"] += 1
-                    alias_changed = True
+            # Alias reconfigure also reloads the filter while skipping the
+            # alias phase, then refreshes aliases. One endpoint commits both
+            # kinds of changes when aliases changed.
+            if "alias" in commit_kinds:
+                self.client.reconfigure_aliases()
+            elif "rule" in commit_kinds:
+                self.client.apply_filter()
+            proposed["pending_alias_reconfigure"] = False
+            proposed["pending_filter_apply"] = False
+            proposed["last_successful_sync_at"] = datetime.now().astimezone().isoformat()
+            if original is None or proposed != original or operations:
+                self.state_store.save(proposed)
+        except Exception as error:
+            rollback_errors = self._rollback(applied, original, operations)
+            message = f"OPNsense policy reconciliation failed: {error}"
+            if rollback_errors:
+                message += "; rollback was incomplete: " + "; ".join(rollback_errors)
             else:
-                object_uuid = self.client.add_alias(desired)
-                state["aliases"][action] = {"uuid": object_uuid, "name": desired["name"]}
-                state["pending_alias_reconfigure"] = True
-                self.state_store.save(state)
-                result["aliases_created"] += 1
-                alias_changed = True
-        if alias_changed or state.get("pending_alias_reconfigure"):
-            self.client.reconfigure_aliases()
-            state["pending_alias_reconfigure"] = False
-            self.state_store.save(state)
-
-        rule_changed = False
-        for action in ("allow", "block"):
-            desired = rules[action]
-            entry = state["rules"].get(action)
-            if entry and action in existing_rules:
-                if _rule_differs(existing_rules[action], desired):
-                    state["pending_filter_apply"] = True
-                    self.state_store.save(state)
-                    self.client.set_rule(entry["uuid"], desired)
-                    result["rules_updated"] += 1
-                    rule_changed = True
-            else:
-                object_uuid = self.client.add_rule(desired)
-                state["rules"][action] = {"uuid": object_uuid, "name": desired["descr"]}
-                state["pending_filter_apply"] = True
-                self.state_store.save(state)
-                result["rules_created"] += 1
-                rule_changed = True
-        if rule_changed or state.get("pending_filter_apply"):
-            self.client.apply_filter()
-            state["pending_filter_apply"] = False
-            self.state_store.save(state)
+                message += "; previous policy was restored"
+            raise ReconciliationError(message) from error
 
         result["active"] = True
-        result["managed_aliases"] = {key: value["uuid"] for key, value in state["aliases"].items()}
-        result["managed_rules"] = {key: value["uuid"] for key, value in state["rules"].items()}
+        result["managed_aliases"] = {key: value["uuid"] for key, value in proposed["aliases"].items()}
+        result["managed_rules"] = {key: value["uuid"] for key, value in proposed["rules"].items()}
+        if operations:
+            LOGGER.info("OPNsense policy sync changed: %s", ", ".join(self._operation_label(operation) for operation in operations))
+        else:
+            LOGGER.info("OPNsense policy sync made no firewall changes")
         return result
+
+    def _rollback(self, applied, original, operations):
+        rollback_state = copy.deepcopy(original) if original is not None else self.state_store.new_state()
+        errors = []
+        touched = set()
+        for operation in reversed(applied):
+            kind = operation["kind"]
+            try:
+                if operation["verb"] == "create":
+                    if operation.get("uuid"):
+                        (self.client.del_alias if kind == "alias" else self.client.del_rule)(operation["uuid"])
+                    touched.add(kind)
+                elif operation["verb"] == "update":
+                    (self.client.set_alias if kind == "alias" else self.client.set_rule)(operation["uuid"], operation["before"])
+                    touched.add(kind)
+                else:
+                    object_uuid = (self.client.add_alias if kind == "alias" else self.client.add_rule)(operation["before"])
+                    touched.add(kind)
+                    if operation["action"] in rollback_state["aliases" if kind == "alias" else "rules"]:
+                        rollback_state["aliases" if kind == "alias" else "rules"][operation["action"]] = self._entry(kind, object_uuid, operation["before"])
+            except Exception as rollback_error:
+                errors.append(f"restore {kind} {operation['action']}: {rollback_error}")
+        try:
+            if "alias" in touched:
+                self.client.reconfigure_aliases()
+            elif "rule" in touched:
+                self.client.apply_filter()
+        except Exception as rollback_error:
+            errors.append(f"reapply restored policy: {rollback_error}")
+        if errors:
+            rollback_state["pending_alias_reconfigure"] = "alias" in touched
+            rollback_state["pending_filter_apply"] = "rule" in touched
+        try:
+            self.state_store.save(rollback_state)
+        except Exception as state_error:
+            errors.append(f"save recovery state: {state_error}")
+        return errors
 
     def stop(self):
         state = self.state_store.load()
@@ -581,6 +585,7 @@ class OPNsenseBackend:
         aliases_to_delete = {}
         missing_rules = []
         missing_aliases = []
+        # The permanent admin path rule is intentionally not part of stop().
         for action in ("allow", "block"):
             entry = state["rules"].get(action)
             if not entry:
@@ -669,6 +674,7 @@ class OPNsenseBackend:
         return status
 
     def status(self, policies):
+        policies = self._coerce_policies(policies)
         status = self._status_base(policies)
         state = self.state_store.load()
         if state is None:
@@ -678,6 +684,8 @@ class OPNsenseBackend:
             })
             return status
         owner_id = state["owner_id"]
+        expected_aliases = desired_aliases(owner_id, policies)
+        expected_rules = desired_rules(owner_id, self.options, policies)
         present_aliases = 0
         present_rules = 0
         errors = []
@@ -693,10 +701,7 @@ class OPNsenseBackend:
                 present_aliases += 1
             except OwnershipError as error:
                 errors.append(str(error))
-        for action in ("allow", "block"):
-            entry = state["rules"].get(action)
-            if not entry:
-                continue
+        for action, entry in state["rules"].items():
             rule = self.client.get_rule(entry["uuid"])
             if rule is None:
                 continue
@@ -705,8 +710,14 @@ class OPNsenseBackend:
                 present_rules += 1
             except OwnershipError as error:
                 errors.append(str(error))
-        aliases_ok = present_aliases == 2 and len(state["aliases"]) == 2
-        rules_ok = present_rules == 2 and len(state["rules"]) == 2
+        aliases_ok = (
+            present_aliases == len(expected_aliases)
+            and set(state["aliases"]) == set(expected_aliases)
+        )
+        rules_ok = (
+            present_rules == len(expected_rules)
+            and set(state["rules"]) == set(expected_rules)
+        )
         status.update({
             "active": aliases_ok and rules_ok and not errors,
             "filter_table": aliases_ok and rules_ok,
@@ -718,3 +729,193 @@ class OPNsenseBackend:
         if errors:
             status["errors"] = errors[:5]
         return status
+
+    @staticmethod
+    def _rows(payload):
+        if isinstance(payload, list):
+            return [row for row in payload if isinstance(row, dict)]
+        if isinstance(payload, dict):
+            rows = payload.get("rows", payload.get("items", []))
+            if isinstance(rows, list):
+                return [row for row in rows if isinstance(row, dict)]
+        return []
+
+    @staticmethod
+    def _lease_expiry(row, now):
+        lease_type = str(row.get("lease_type", row.get("type", ""))).lower()
+        value = row.get("expire", row.get("expires", row.get("ends", row.get("expiry"))))
+        if lease_type == "static" or value in (None, "", 0, "0", 0x7FFFFFFF, str(0x7FFFFFFF), "never", "infinite"):
+            return "Static", False
+        try:
+            timestamp = float(value)
+        except (TypeError, ValueError):
+            try:
+                expiry = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            except ValueError:
+                return str(value)[:64], False
+            return expiry.astimezone().isoformat(timespec="minutes"), expiry.timestamp() <= now
+        if timestamp <= now:
+            return "", True
+        return datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="minutes"), False
+
+    def list_leases(self):
+        """Return current DHCP leases in the shape used by KIRA's Devices page."""
+        backend = self.options.get("dhcp_backend", "dnsmasq")
+        payload = self.client.read_dhcp_leases(backend)
+        now = time.time()
+        leases = {}
+        for row in self._rows(payload):
+            address = row.get("address", row.get("ip", row.get("ipaddr", "")))
+            mac = row.get("hwaddr", row.get("mac", row.get("mac_address", "")))
+            try:
+                address = str(ipaddress.ip_address(str(address)))
+            except ValueError:
+                continue
+            if ipaddress.ip_address(address).version != 4:
+                continue
+            mac = str(mac).strip().lower().replace("-", ":")
+            if not MAC_RE.fullmatch(mac):
+                continue
+            expires_at, expired = self._lease_expiry(row, now)
+            if expired:
+                continue
+            hostname = row.get("hostname", row.get("host", ""))
+            if hostname in (None, "*", "-"):
+                hostname = ""
+            lease = {
+                "address": address,
+                "mac": mac,
+                "hostname": str(hostname)[:255],
+                "expires_at": expires_at,
+                "device_name": "",
+                "profile": "",
+                "traffic": None,
+            }
+            leases[(mac, address)] = lease
+            if len(leases) >= MAX_LEASES:
+                break
+        return sorted(leases.values(), key=lambda row: (row["hostname"].casefold(), row["address"]))
+
+    @staticmethod
+    def _unwrap_values(payload):
+        if not isinstance(payload, dict):
+            return {}
+        payload = payload.get("message", payload)
+        if not isinstance(payload, dict):
+            return {}
+        return {
+            key: (value.get("value") if isinstance(value, dict) else value)
+            for key, value in payload.items()
+        }
+
+    @staticmethod
+    def _counter_value(row, name):
+        candidates = [row.get(name), row.get(f"{name}_count")]
+        stats = row.get("statistics") or row.get("counters")
+        if isinstance(stats, dict):
+            candidates.extend((stats.get(name), stats.get(name.replace("_", " "))))
+        for candidate in candidates:
+            if isinstance(candidate, dict):
+                candidate = candidate.get("value")
+            try:
+                if candidate not in (None, "", "~", "-"):
+                    return max(0, int(float(candidate)))
+            except (TypeError, ValueError):
+                continue
+        return 0
+
+    def get_status(self, rules, now=None):
+        """Return the dashboard status payload, degrading safely if API access fails."""
+        policies = self._coerce_policies(rules, now)
+        try:
+            status = self.status(policies)
+            gateway_payload = self.client.read_gateway_status()
+            gateway_rows = self._rows(gateway_payload)
+            wanted_gateway = str(self.options.get("wan_gateway") or self.options.get("wan_interface") or "").casefold()
+            gateway = next((row for row in gateway_rows if str(row.get("name", "")).casefold() == wanted_gateway), None)
+            if gateway is None:
+                gateway = next((row for row in gateway_rows if str(row.get("default", "")).lower() in ("1", "true", "yes")), None)
+            if gateway is None and gateway_rows:
+                gateway = gateway_rows[0]
+            raw_gateway_state = str((gateway or {}).get("status", "unknown")).strip().lower()
+            gateway_online = raw_gateway_state in ("none", "online", "up", "active", "ok")
+            gateway_state = "online" if gateway_online else "degraded" if raw_gateway_state in ("loss", "delay", "warning") else "down" if raw_gateway_state in ("down", "offline") else "unknown"
+
+            interface_state = "unknown"
+            forwarded = {"packets": 0, "bytes": 0}
+            try:
+                interface_payload = self.client.read_interface_status(self.options.get("wan_interface"))
+                interface = self._unwrap_values(interface_payload)
+                interface_state = str(interface.get("status", "unknown")).lower()
+                forwarded = {
+                    "packets": self._counter_value(interface, "packets transmitted"),
+                    "bytes": self._counter_value(interface, "bytes transmitted"),
+                }
+            except OPNsenseError:
+                pass
+
+            counters = {"packets": 0, "bytes": 0}
+            state = self.state_store.load()
+            owner_id = state["owner_id"] if state else None
+            for row in self._rows(self.client.search_rules(show_all=1)):
+                if owner_id is None or not _is_owned(self._row_marker(row, "rule"), owner_id):
+                    continue
+                action = str(row.get("action", "")).lower()
+                if action in ("block", "reject", "drop"):
+                    counters["packets"] += self._counter_value(row, "packets")
+                    counters["bytes"] += self._counter_value(row, "bytes")
+
+            lease_available = True
+            try:
+                self.list_leases()
+            except OPNsenseError:
+                lease_available = False
+            active = bool(status["filter_table"] and gateway_online and interface_state not in ("down", "no carrier"))
+            status.update({
+                "backend": "opnsense",
+                "available": True,
+                "degraded": not active or not lease_available,
+                "active": active,
+                "wan_gateway_state": gateway_state,
+                "wan_gateway": gateway or {},
+                "wan_default_route": gateway_online,
+                "ipv4_forwarding": active,
+                "forwarding_state": "active" if active else "degraded",
+                "wan_interface_state": interface_state,
+                "forwarded": forwarded,
+                "blocked": counters,
+                "nat_table": True,
+                "kira-gateway": "active" if active else "degraded",
+                "kira-dhcp": "active" if lease_available else "unavailable",
+                "kira-policy-sync.timer": "unknown",
+                "service_state": "active" if active else "degraded",
+                "last_successful_sync_at": (state or {}).get("last_successful_sync_at"),
+                "last_updated": datetime.now().astimezone().isoformat(),
+            })
+            return status
+        except OPNsenseError as error:
+            status = self._status_base(policies)
+            state = self.state_store.load()
+            status.update({
+                "backend": "opnsense",
+                "available": False,
+                "active": False,
+                "degraded": True,
+                "wan_default_route": False,
+                "ipv4_forwarding": False,
+                "forwarding_state": "unavailable",
+                "wan_gateway_state": "unknown",
+                "wan_interface_state": "unknown",
+                "filter_table": False,
+                "nat_table": False,
+                "kira-gateway": "unavailable",
+                "kira-dhcp": "unavailable",
+                "kira-policy-sync.timer": "unknown",
+                "service_state": "unavailable",
+                "managed_aliases": {},
+                "managed_rules": {},
+                "last_successful_sync_at": (state or {}).get("last_successful_sync_at"),
+                "last_updated": datetime.now().astimezone().isoformat(),
+                "errors": [str(error)[:240]],
+            })
+            return status
