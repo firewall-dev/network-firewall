@@ -78,7 +78,7 @@ def load_config(path):
     else:
         raise ValueError("backend must be nftables or opnsense")
     status_value = data.get("status_path", str(STATUS_FILE))
-    if not isinstance(status_value, str) or not Path(status_value).is_absolute():
+    if not isinstance(status_value, str) or (not Path(status_value).is_absolute() and not status_value.startswith(("/", "\\"))):
         raise ValueError("status_path must be an absolute path")
     config["backend"] = backend
     config["status_path"] = Path(status_value)
@@ -195,7 +195,7 @@ def _load_nftables_config(data):
     if not database_path.is_absolute() and not database_value.startswith("/"):
         raise ValueError("database_path must be an absolute path")
     traffic_value = data.get("traffic_database_path", "/var/lib/kira/gateway-traffic.sqlite3")
-    if not isinstance(traffic_value, str) or not Path(traffic_value).is_absolute():
+    if not isinstance(traffic_value, str) or (not Path(traffic_value).is_absolute() and not traffic_value.startswith("/")):
         raise ValueError("traffic_database_path must be an absolute path")
     return {
         "wan_interface": wan,

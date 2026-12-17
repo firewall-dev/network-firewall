@@ -1,4 +1,5 @@
 import base64
+from contextlib import closing
 from datetime import datetime
 import importlib.util
 import json
@@ -17,6 +18,7 @@ if str(GATEWAY_DIR) not in sys.path:
     sys.path.insert(0, str(GATEWAY_DIR))
 
 import opnsense
+import opnsense_client
 from opnsense import (
     ALIAS_NAMES,
     OPNsenseBackend,
@@ -233,11 +235,12 @@ class ConfigTests(unittest.TestCase):
     def test_legacy_sqlite_active_ip_policies_still_works(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "kira.sqlite3"
-            with sqlite3.connect(path) as db:
-                db.execute("CREATE TABLE rules (rule_type TEXT, target TEXT, action TEXT, schedule_enabled INTEGER, schedule_days TEXT, start_time TEXT, end_time TEXT)")
-                db.execute("INSERT INTO rules VALUES ('ip','10.0.0.7/24','block',0,'','','')")
-                db.execute("INSERT INTO rules VALUES ('ip','2001:db8::1','block',0,'','','')")
-                db.execute("INSERT INTO rules VALUES ('domain','example.com','block',0,'','','')")
+            with closing(sqlite3.connect(path)) as connection:
+                with connection as db:
+                    db.execute("CREATE TABLE rules (rule_type TEXT, target TEXT, action TEXT, schedule_enabled INTEGER, schedule_days TEXT, start_time TEXT, end_time TEXT)")
+                    db.execute("INSERT INTO rules VALUES ('ip','10.0.0.7/24','block',0,'','','')")
+                    db.execute("INSERT INTO rules VALUES ('ip','2001:db8::1','block',0,'','','')")
+                    db.execute("INSERT INTO rules VALUES ('domain','example.com','block',0,'','','')")
             active = kira_gateway.active_ip_policies(path, datetime(2026, 1, 5, 12, 0))
             self.assertEqual([str(n) for n in active["block"]], ["10.0.0.0/24"])
             self.assertEqual(active["allow"], [])
@@ -261,6 +264,7 @@ class BackendTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission mode bits are deployment-specific")
     def test_first_sync_creates_marked_objects_and_second_sync_is_idempotent(self):
         from ipaddress import ip_network
 
@@ -466,9 +470,9 @@ class ClientTests(unittest.TestCase):
             captured["headers"] = dict(request.header_items())
             return self.FakeResponse({"rows": [{"uuid": "u1", "name": "KIRA_ALLOW_V4"}]})
 
-        with patch.object(opnsense, "urlopen", fake_urlopen):
+        with patch.object(opnsense_client, "urlopen", fake_urlopen):
             rows = client.search_aliases()
-        self.assertEqual(captured["url"], "https://opnsense.local/api/firewall/alias/searchItem")
+        self.assertEqual(captured["url"], "https://opnsense.local/api/firewall/alias/searchItem?current=1&rowCount=200")
         expected = "Basic " + base64.b64encode(b"key:secret").decode()
         self.assertEqual(captured["headers"]["Authorization"], expected)
         self.assertEqual(rows[0]["uuid"], "u1")
@@ -481,13 +485,13 @@ class ClientTests(unittest.TestCase):
         def raise_404(request, timeout=None, context=None):
             raise HTTPError(request.full_url, 404, "Not Found", {}, None)
 
-        with patch.object(opnsense, "urlopen", raise_404):
+        with patch.object(opnsense_client, "urlopen", raise_404):
             self.assertIsNone(client.get_alias("missing"))
 
         def failed_add(request, timeout=None, context=None):
             return self.FakeResponse({"result": "failed", "validations": {"alias.name": "exists"}})
 
-        with patch.object(opnsense, "urlopen", failed_add):
+        with patch.object(opnsense_client, "urlopen", failed_add):
             with self.assertRaises(OPNsenseError):
                 client.add_alias({"name": "x"})
 

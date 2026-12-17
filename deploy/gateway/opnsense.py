@@ -5,26 +5,19 @@ Ownership is proven two ways: UUIDs are recorded in a state file on the agent
 host, and every object created carries a marker with this agent's random owner
 id.  Foreign objects are never adopted, overwritten, or deleted.
 """
-import base64
 from datetime import datetime
 import json
 import os
 from pathlib import Path
-import ssl
 import tempfile
 import uuid as uuid_module
-from urllib.error import HTTPError, URLError
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+
+from opnsense_client import OPNsenseClient, OPNsenseAPIError as OPNsenseError
+
 
 OWNER_MARKER = "KIRA managed"
 ALIAS_NAMES = {"allow": "KIRA_ALLOW_V4", "block": "KIRA_BLOCK_V4"}
 STATE_VERSION = 1
-MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-
-
-class OPNsenseError(RuntimeError):
-    """Raised when OPNsense configuration or API communication fails."""
 
 
 class OwnershipError(OPNsenseError):
@@ -40,248 +33,29 @@ def description_for(owner_id, text):
     return description[:255]
 
 
-def _is_owned(description, owner_id):
-    return isinstance(description, str) and description.startswith(owner_marker(owner_id))
-
-
-def _ssl_context(verify_tls=True, ca_file=None):
-    if not verify_tls:
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-        return context
-    return ssl.create_default_context(cafile=str(ca_file) if ca_file else None)
-
-
 def _normalize_enabled(value):
     if isinstance(value, bool):
         return "1" if value else "0"
     if isinstance(value, (int, float)):
         return "1" if value else "0"
-    text = str(value).strip().lower()
-    return "1" if text in ("1", "true", "yes", "on") else "0"
+    return "1" if str(value).strip().lower() in ("1", "true", "yes", "on") else "0"
 
 
 def _normalize_lines(value):
     if value is None:
         return ()
-    if isinstance(value, (list, tuple)):
-        items = value
-    else:
-        items = str(value).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    items = value if isinstance(value, (list, tuple)) else str(value).replace("\r\n", "\n").replace("\r", "\n").split("\n")
     return tuple(sorted(str(item).strip() for item in items if str(item).strip()))
 
 
 def _normalize_scalar(value):
     if isinstance(value, (list, tuple)):
-        if len(value) == 1:
-            return str(value[0])
-        return ",".join(str(item) for item in value)
+        return str(value[0]) if len(value) == 1 else ",".join(str(item) for item in value)
     return str(value)
 
 
-class OPNsenseClient:
-    """Small stdlib-only client for the OPNsense core firewall APIs."""
-
-    def __init__(self, base_url, api_key, api_secret, timeout=15, verify_tls=True, ca_file=None):
-        if not isinstance(base_url, str) or not base_url.strip():
-            raise ValueError("OPNsense URL is required")
-        if not isinstance(api_key, str) or not api_key.strip() or not isinstance(api_secret, str) or not api_secret.strip():
-            raise ValueError("OPNsense API key and secret are required")
-        self.base_url = base_url.strip().rstrip("/")
-        self._api_key = api_key.strip()
-        self._api_secret = api_secret.strip()
-        self.timeout = timeout
-        self.verify_tls = verify_tls
-        self.ca_file = ca_file
-        self._auth = base64.b64encode(f"{self._api_key}:{self._api_secret}".encode()).decode("ascii")
-        self._ssl_context = _ssl_context(verify_tls, ca_file)
-
-    def __repr__(self):
-        return f"OPNsenseClient(base_url={self.base_url!r}, verify_tls={self.verify_tls!r})"
-
-    def _request(self, method, path, payload=None):
-        if not isinstance(path, str) or not path.startswith("/"):
-            raise ValueError("OPNsense API path must start with /")
-        url = self.base_url + path
-        data = None
-        headers = {
-            "Authorization": f"Basic {self._auth}",
-            "Accept": "application/json",
-            "User-Agent": "KIRA-gateway/1.0",
-        }
-        if payload is not None:
-            data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        request = Request(url, data=data, headers=headers, method=method)
-        try:
-            with urlopen(request, timeout=self.timeout, context=self._ssl_context) as response:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
-        except HTTPError as error:
-            message = self._error_detail(error)
-            raise OPNsenseError(f"OPNsense API returned HTTP {error.code} for {method} {path}: {message}") from error
-        except (URLError, TimeoutError, OSError) as error:
-            raise OPNsenseError(f"Could not reach OPNsense API at {self.base_url}: {error}") from error
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise OPNsenseError("OPNsense API response is too large")
-        if not raw.strip():
-            return {}
-        try:
-            result = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise OPNsenseError(f"OPNsense API returned invalid JSON for {method} {path}") from error
-        self._check_response(result, path)
-        return result
-
-    @staticmethod
-    def _error_detail(error):
-        try:
-            body = error.read(2048)
-        except Exception:
-            return "request failed"
-        if not body:
-            return "request failed"
-        try:
-            parsed = json.loads(body.decode("utf-8"))
-            if isinstance(parsed, dict):
-                for key in ("errorMessage", "error", "message", "status"):
-                    value = parsed.get(key)
-                    if isinstance(value, str) and value.strip():
-                        return value.strip()[:300]
-                validations = parsed.get("validations")
-                if validations:
-                    return json.dumps(validations, sort_keys=True)[:300]
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            pass
-        return body.decode("utf-8", "replace").strip()[:300] or "request failed"
-
-    @staticmethod
-    def _check_response(result, path):
-        if not isinstance(result, dict):
-            return
-        result_value = result.get("result")
-        if isinstance(result_value, str) and result_value.strip().lower() in ("failed", "error"):
-            detail = result.get("validations") or result.get("errorMessage") or result.get("error") or "validation failed"
-            raise OPNsenseError(f"OPNsense rejected change for {path}: {str(detail)[:300]}")
-        if isinstance(result.get("validations"), dict) and result["validations"]:
-            raise OPNsenseError(f"OPNsense rejected change for {path}: {str(result['validations'])[:300]}")
-        status = result.get("status")
-        if isinstance(status, str) and status.strip().lower() in ("failed", "error"):
-            raise OPNsenseError(f"OPNsense reported failure for {path}: {status[:100]}")
-        error_value = result.get("error")
-        if isinstance(error_value, str) and error_value.strip() and result.get("status") != "ok":
-            raise OPNsenseError(f"OPNsense reported an error for {path}: {error_value[:300]}")
-
-    @staticmethod
-    def _extract_uuid(result, path):
-        if isinstance(result, dict):
-            value = result.get("uuid")
-            if not value and isinstance(result.get("result"), dict):
-                value = result["result"].get("uuid")
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        raise OPNsenseError(f"OPNsense did not return a UUID for {path}")
-
-    @staticmethod
-    def _unwrap(result, key):
-        if isinstance(result, dict) and isinstance(result.get(key), dict):
-            return result[key]
-        if isinstance(result, dict) and "uuid" in result and "name" not in result:
-            nested = result.get(key)
-            if isinstance(nested, dict):
-                return nested
-        return result if isinstance(result, dict) else {}
-
-    def _search(self, path):
-        rows = []
-        seen_uuids = set()
-        current = 1
-        row_count = 200
-        while True:
-            suffix = "" if current == 1 else f"?current={current}&rowCount={row_count}"
-            result = self._request("GET", path + suffix)
-            if isinstance(result, list):
-                page = result
-                total = len(page)
-            elif isinstance(result, dict):
-                page = result.get("rows")
-                if not isinstance(page, list):
-                    raise OPNsenseError(f"OPNsense returned an invalid list for {path}")
-                total = result.get("total")
-                total = int(total) if isinstance(total, (int, float, str)) and str(total).isdigit() else len(page)
-            else:
-                raise OPNsenseError(f"OPNsense returned an invalid list for {path}")
-            added = 0
-            for row in page:
-                if not isinstance(row, dict):
-                    continue
-                identity = row.get("uuid")
-                if isinstance(identity, str) and identity:
-                    if identity in seen_uuids:
-                        continue
-                    seen_uuids.add(identity)
-                normalized = dict(row)
-                if "description" not in normalized and "descr" in normalized:
-                    normalized["description"] = normalized["descr"]
-                rows.append(normalized)
-                added += 1
-            if not page or not added or len(rows) >= total or current >= 1000:
-                break
-            current += 1
-            row_count = max(200, total if total <= 5000 else 200)
-        return rows
-
-    def search_aliases(self):
-        return self._search("/api/firewall/alias/searchItem")
-
-    def get_alias(self, object_uuid):
-        try:
-            result = self._request("GET", f"/api/firewall/alias/getItem/{quote(str(object_uuid), safe='')}")
-        except OPNsenseError as error:
-            if "HTTP 404" in str(error):
-                return None
-            raise
-        alias = self._unwrap(result, "alias")
-        return alias if alias else None
-
-    def add_alias(self, alias):
-        result = self._request("POST", "/api/firewall/alias/addItem", {"alias": alias})
-        return self._extract_uuid(result, "/api/firewall/alias/addItem")
-
-    def set_alias(self, object_uuid, alias):
-        return self._request("POST", f"/api/firewall/alias/setItem/{quote(str(object_uuid), safe='')}", {"alias": alias})
-
-    def del_alias(self, object_uuid):
-        return self._request("POST", f"/api/firewall/alias/delItem/{quote(str(object_uuid), safe='')}", {})
-
-    def reconfigure_aliases(self):
-        return self._request("POST", "/api/firewall/alias/reconfigure", {})
-
-    def search_rules(self):
-        return self._search("/api/firewall/filter/searchRule")
-
-    def get_rule(self, object_uuid):
-        try:
-            result = self._request("GET", f"/api/firewall/filter/getRule/{quote(str(object_uuid), safe='')}")
-        except OPNsenseError as error:
-            if "HTTP 404" in str(error):
-                return None
-            raise
-        rule = self._unwrap(result, "rule")
-        return rule if rule else None
-
-    def add_rule(self, rule):
-        result = self._request("POST", "/api/firewall/filter/addRule", {"rule": rule})
-        return self._extract_uuid(result, "/api/firewall/filter/addRule")
-
-    def set_rule(self, object_uuid, rule):
-        return self._request("POST", f"/api/firewall/filter/setRule/{quote(str(object_uuid), safe='')}", {"rule": rule})
-
-    def del_rule(self, object_uuid):
-        return self._request("POST", f"/api/firewall/filter/delRule/{quote(str(object_uuid), safe='')}", {})
-
-    def apply_filter(self):
-        return self._request("POST", "/api/firewall/filter/apply", {})
+def _is_owned(description, owner_id):
+    return isinstance(description, str) and description.startswith(owner_marker(owner_id))
 
 
 class StateStore:
