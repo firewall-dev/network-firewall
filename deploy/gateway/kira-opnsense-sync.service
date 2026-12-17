@@ -5,4 +5,5 @@ After=kira-opnsense.service
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/kira/opnsense.env
 ExecStart=/usr/bin/python3 /opt/kira/deploy/gateway/kira-gateway.py sync --config /etc/kira/gateway.json

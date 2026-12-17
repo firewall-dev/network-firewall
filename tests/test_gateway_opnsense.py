@@ -10,7 +10,9 @@ import stat
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from contextlib import redirect_stdout
+from io import StringIO
 
 ROOT = Path(__file__).resolve().parent.parent
 GATEWAY_DIR = ROOT / "deploy" / "gateway"
@@ -43,6 +45,8 @@ from policy import (
 spec = importlib.util.spec_from_file_location("kira_gateway", GATEWAY_DIR / "kira-gateway.py")
 kira_gateway = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(kira_gateway)
+read_opnsense_credentials = kira_gateway.read_opnsense_credentials
+validate_credentials_file_mode = kira_gateway.validate_credentials_file_mode
 
 
 class FakeOPNsenseClient:
@@ -239,6 +243,11 @@ class ConfigTests(unittest.TestCase):
             config_path.write_text(json.dumps(payload), encoding="utf-8")
             with self.assertRaises(ValueError):
                 kira_gateway.load_config(config_path)
+            payload = self._base_config(directory)
+            payload["opnsense"]["state_path"] = "relative-state.json"
+            config_path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                kira_gateway.load_config(config_path)
 
             payload = self._base_config(directory)
             del payload["policy_source"]
@@ -254,11 +263,92 @@ class ConfigTests(unittest.TestCase):
             config_path.write_text(json.dumps(payload), encoding="utf-8")
             with self.assertRaises(ValueError):
                 kira_gateway.load_config(config_path)
+
+    def test_opnsense_config_accepts_secure_external_credential_reference_and_validates_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "gateway.json"
             payload = self._base_config(directory)
-            payload["opnsense"]["state_path"] = "relative-state.json"
+            section = payload["opnsense"]
+            section.pop("url")
+            section.pop("api_key_env")
+            section.pop("api_secret_env")
+            section.update({
+                "base_url": "https://firewall.example.lan",
+                "credentials_file": str(Path(directory) / "credentials.json"),
+                "ca_bundle": str(Path(directory) / "ca.pem"),
+                "timeout_seconds": 9,
+                "retries": 4,
+            })
             config_path.write_text(json.dumps(payload), encoding="utf-8")
-            with self.assertRaises(ValueError):
+            config = kira_gateway.load_config(config_path)
+            self.assertEqual(config["opnsense"]["base_url"], "https://firewall.example.lan")
+            self.assertEqual(config["opnsense"]["ca_bundle"], str(Path(directory) / "ca.pem"))
+            self.assertEqual(config["opnsense"]["timeout"], 9.0)
+            self.assertEqual(config["opnsense"]["retries"], 4)
+
+            section["api_key"] = "do-not-allow"
+            config_path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "must not be stored in gateway.json"):
                 kira_gateway.load_config(config_path)
+
+            section.pop("api_key")
+            section["retries"] = 6
+            config_path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "retries"):
+                kira_gateway.load_config(config_path)
+
+    def test_credentials_file_rejects_group_or_world_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "credentials.json"
+            path.write_text(json.dumps({"api_key": "test-key", "api_secret": "test-secret"}), encoding="utf-8")
+            check_mode = validate_credentials_file_mode
+            with patch.object(kira_gateway, "validate_credentials_file_mode", side_effect=lambda _mode: check_mode(0o100640, is_posix=True)):
+                with self.assertRaisesRegex(ValueError, "mode 0600"):
+                    read_opnsense_credentials({"credentials_file": str(path)})
+            with patch.object(kira_gateway, "validate_credentials_file_mode", side_effect=lambda _mode: check_mode(0o100600, is_posix=True)):
+                self.assertEqual(read_opnsense_credentials({"credentials_file": str(path)}), ("test-key", "test-secret"))
+
+    def test_credentials_can_come_from_environment_and_inline_values_are_not_required(self):
+        with patch.dict(os.environ, {"TEST_OPNSENSE_KEY": "env-key", "TEST_OPNSENSE_SECRET": "env-secret"}):
+            self.assertEqual(read_opnsense_credentials({
+                "api_key_env": "TEST_OPNSENSE_KEY",
+                "api_secret_env": "TEST_OPNSENSE_SECRET",
+            }), ("env-key", "env-secret"))
+
+    def test_apply_dry_run_uses_plan_without_applying_gateway(self):
+        with tempfile.TemporaryDirectory() as directory:
+            payload = json.loads((GATEWAY_DIR / "gateway.example.json").read_text(encoding="utf-8"))
+            payload["policy_source"] = {"type": "json", "path": str(Path(directory) / "policy.json")}
+            Path(payload["policy_source"]["path"]).write_text('{"rules": []}', encoding="utf-8")
+            config_path = Path(directory) / "gateway.json"
+            config_path.write_text(json.dumps(payload), encoding="utf-8")
+            output = StringIO()
+            with patch.object(sys, "argv", ["kira-gateway.py", "apply", "--dry-run", "--config", str(config_path)]), redirect_stdout(output):
+                self.assertEqual(kira_gateway.main(), 0)
+            self.assertIn("table inet kira", output.getvalue())
+
+    def test_opnsense_plan_status_and_apply_dry_run_use_selected_backend(self):
+        with tempfile.TemporaryDirectory() as directory:
+            payload = self._base_config(directory)
+            policy_path = Path(directory) / "policy.json"
+            policy_path.write_text('{"rules": []}', encoding="utf-8")
+            payload["policy_source"] = {"type": "json", "path": str(policy_path)}
+            config_path = Path(directory) / "gateway.json"
+            config_path.write_text(json.dumps(payload), encoding="utf-8")
+            backend = MagicMock()
+            backend.plan.return_value = "No OPNsense changes required."
+            backend.get_status.return_value = {"backend": "opnsense", "available": True}
+            for action, extra, expected in (
+                ("plan", [], "No OPNsense changes required."),
+                ("apply", ["--dry-run"], "No OPNsense changes required."),
+                ("status", [], '"backend": "opnsense"'),
+            ):
+                output = StringIO()
+                argv = ["kira-gateway.py", action, *extra, "--config", str(config_path)]
+                with patch.object(sys, "argv", argv), patch.object(kira_gateway, "build_opnsense_backend", return_value=backend), redirect_stdout(output):
+                    self.assertEqual(kira_gateway.main(), 0)
+                self.assertIn(expected, output.getvalue())
+            backend.apply_policy.assert_not_called()
 
     def test_legacy_nftables_example_config_still_loads(self):
         config = kira_gateway.load_config(GATEWAY_DIR / "gateway.example.json")

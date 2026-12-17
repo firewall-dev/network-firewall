@@ -1,15 +1,16 @@
 {
   "backend": "opnsense",
   "opnsense": {
-    "url": "https://192.168.50.1",
-    "api_key_env": "KIRA_OPNSENSE_API_KEY",
-    "api_secret_env": "KIRA_OPNSENSE_API_SECRET",
+    "base_url": "https://192.168.50.1",
+    "credentials_file": "/etc/kira/opnsense-credentials.json",
     "interface": "lan",
     "source_network": "192.168.50.0/24",
     "sequence": 1,
     "verify_tls": true,
-    "ca_file": "/etc/kira/opnsense-ca.pem",
-    "timeout": 15,
+    "ca_bundle": "/etc/kira/opnsense-ca.pem",
+    "timeout_seconds": 15,
+    "retries": 2,
+    "retry_backoff": 0.25,
     "state_path": "/var/lib/kira/opnsense-state.json"
   },
   "policy_source": {

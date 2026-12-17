@@ -14,17 +14,25 @@ responses. `timeout` is per attempt.
 
 ## Configuration
 
-The constructor accepts either an OPNsense config section or a full gateway
-config containing an `opnsense` section. Credentials can be set inline for
-development, read from environment variables, or read from absolute file paths:
+The gateway refuses API key or secret values in `gateway.json`. Provide both
+through environment variables, or store them in a separate JSON file with
+permissions set to `0600`. The gateway rejects a credentials file with any
+group or other permission bits. Example credentials file:
+
+```json
+{"api_key":"replace-me","api_secret":"replace-me"}
+```
+
+Gateway configuration uses a credentials file (or the environment variable
+references shown here):
 
 ```json
 {
   "opnsense": {
-    "url": "https://firewall.example.lan",
+    "base_url": "https://firewall.example.lan",
     "api_key_env": "KIRA_OPNSENSE_API_KEY",
     "api_secret_env": "KIRA_OPNSENSE_API_SECRET",
-    "timeout": 15,
+    "timeout_seconds": 15,
     "retries": 2,
     "retry_backoff": 0.25,
     "verify_tls": true,
@@ -32,6 +40,12 @@ development, read from environment variables, or read from absolute file paths:
   }
 }
 ```
+
+Set either `credentials_file` or the `api_key_env`/`api_secret_env` references,
+not both. When no references are supplied, the environment names default to
+`KIRA_OPNSENSE_API_KEY` and `KIRA_OPNSENSE_API_SECRET`. `plan` and
+`apply --dry-run` read the live OPNsense objects to show the actual diff and
+therefore need valid credentials, but they do not write changes.
 
 ## Endpoint and version assumptions
 

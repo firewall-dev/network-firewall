@@ -6,6 +6,7 @@ Wants=kira-opnsense-sync.timer
 
 [Service]
 Type=oneshot
+EnvironmentFile=-/etc/kira/opnsense.env
 ExecStart=/usr/bin/python3 /opt/kira/deploy/gateway/kira-gateway.py apply --config /etc/kira/gateway.json
 ExecStop=/usr/bin/python3 /opt/kira/deploy/gateway/kira-gateway.py stop --config /etc/kira/gateway.json
 RemainAfterExit=yes
