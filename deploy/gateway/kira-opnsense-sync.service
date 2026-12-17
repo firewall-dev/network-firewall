@@ -1,0 +1,8 @@
+[Unit]
+Description=Sync active KIRA IP rules to OPNsense
+Requires=kira-opnsense.service
+After=kira-opnsense.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/kira/deploy/gateway/kira-gateway.py sync --config /etc/kira/gateway.json

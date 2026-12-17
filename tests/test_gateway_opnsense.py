@@ -1,0 +1,496 @@
+import base64
+from datetime import datetime
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+GATEWAY_DIR = ROOT / "deploy" / "gateway"
+if str(GATEWAY_DIR) not in sys.path:
+    sys.path.insert(0, str(GATEWAY_DIR))
+
+import opnsense
+from opnsense import (
+    ALIAS_NAMES,
+    OPNsenseBackend,
+    OPNsenseClient,
+    OPNsenseError,
+    OwnershipError,
+    StateStore,
+    desired_aliases,
+    desired_rules,
+)
+from policy import (
+    HttpPolicySource,
+    JsonFilePolicySource,
+    PolicySnapshot,
+    active_policies_from_snapshot,
+    build_policy_source,
+    normalize_rule,
+    schedule_is_active,
+    snapshot_from_payload,
+)
+
+spec = importlib.util.spec_from_file_location("kira_gateway", GATEWAY_DIR / "kira-gateway.py")
+kira_gateway = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(kira_gateway)
+
+
+class FakeOPNsenseClient:
+    def __init__(self):
+        self.aliases = {}
+        self.rules = {}
+        self.calls = []
+        self.counter = 0
+
+    def _next_uuid(self, prefix):
+        self.counter += 1
+        return f"{prefix}-{self.counter}"
+
+    def search_aliases(self):
+        self.calls.append(("search_aliases",))
+        return [
+            {"uuid": object_uuid, "name": item.get("name"), "description": item.get("description")}
+            for object_uuid, item in sorted(self.aliases.items())
+        ]
+
+    def get_alias(self, object_uuid):
+        self.calls.append(("get_alias", object_uuid))
+        item = self.aliases.get(object_uuid)
+        return dict(item) if item is not None else None
+
+    def add_alias(self, alias):
+        self.calls.append(("add_alias", dict(alias)))
+        object_uuid = self._next_uuid("alias")
+        self.aliases[object_uuid] = dict(alias)
+        return object_uuid
+
+    def set_alias(self, object_uuid, alias):
+        self.calls.append(("set_alias", object_uuid, dict(alias)))
+        self.aliases[object_uuid] = dict(alias)
+
+    def del_alias(self, object_uuid):
+        self.calls.append(("del_alias", object_uuid))
+        self.aliases.pop(object_uuid, None)
+
+    def reconfigure_aliases(self):
+        self.calls.append(("reconfigure_aliases",))
+
+    def get_rule(self, object_uuid):
+        self.calls.append(("get_rule", object_uuid))
+        item = self.rules.get(object_uuid)
+        return dict(item) if item is not None else None
+
+    def add_rule(self, rule):
+        self.calls.append(("add_rule", dict(rule)))
+        object_uuid = self._next_uuid("rule")
+        self.rules[object_uuid] = dict(rule)
+        return object_uuid
+
+    def set_rule(self, object_uuid, rule):
+        self.calls.append(("set_rule", object_uuid, dict(rule)))
+        self.rules[object_uuid] = dict(rule)
+
+    def del_rule(self, object_uuid):
+        self.calls.append(("del_rule", object_uuid))
+        self.rules.pop(object_uuid, None)
+
+    def apply_filter(self):
+        self.calls.append(("apply_filter",))
+
+    def write_calls(self):
+        write_names = {
+            "add_alias", "set_alias", "del_alias", "reconfigure_aliases",
+            "add_rule", "set_rule", "del_rule", "apply_filter",
+        }
+        return [call for call in self.calls if call[0] in write_names]
+
+
+def policies(allow=(), block=()):
+    return {"allow": list(allow), "block": list(block)}
+
+
+class PolicyTests(unittest.TestCase):
+    def test_schedules_are_evaluated_in_local_time_including_overnight(self):
+        daytime = normalize_rule({
+            "rule_type": "ip", "target": "10.0.0.0/8", "action": "block",
+            "schedule_enabled": True, "schedule_days": ["mon"],
+            "start_time": "08:00", "end_time": "09:00",
+        })
+        self.assertTrue(schedule_is_active(daytime, datetime(2026, 1, 5, 8, 30)))
+        self.assertFalse(schedule_is_active(daytime, datetime(2026, 1, 5, 9, 0)))
+        overnight = normalize_rule({
+            "rule_type": "ip", "target": "10.0.0.0/8", "action": "block",
+            "schedule_enabled": True, "schedule_days": ["mon"],
+            "start_time": "22:00", "end_time": "06:00",
+        })
+        self.assertTrue(schedule_is_active(overnight, datetime(2026, 1, 5, 23, 0)))
+        self.assertTrue(schedule_is_active(overnight, datetime(2026, 1, 6, 5, 0)))
+        self.assertFalse(schedule_is_active(overnight, datetime(2026, 1, 6, 6, 0)))
+
+    def test_active_policies_filter_collapse_and_ignore_domains_and_ipv6(self):
+        snapshot = snapshot_from_payload({
+            "rules": [
+                {"rule_type": "ip", "target": "10.0.0.1/24", "action": "block"},
+                {"rule_type": "ip", "target": "10.0.0.0/25", "action": "block"},
+                {"rule_type": "ip", "target": "2001:db8::/32", "action": "block"},
+                {"rule_type": "domain", "target": "example.com", "action": "block"},
+                {"rule_type": "ip", "target": "192.168.1.0/24", "action": "allow",
+                 "schedule_enabled": True, "schedule_days": "mon",
+                 "start_time": "10:00", "end_time": "11:00"},
+            ]
+        })
+        active = active_policies_from_snapshot(snapshot, datetime(2026, 1, 5, 9, 0))
+        self.assertEqual([str(n) for n in active["block"]], ["10.0.0.0/24"])
+        self.assertEqual(active["allow"], [])
+        active = active_policies_from_snapshot(snapshot, datetime(2026, 1, 5, 10, 30))
+        self.assertEqual([str(n) for n in active["allow"]], ["192.168.1.0/24"])
+
+    def test_json_file_policy_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "policy.json"
+            path.write_text(json.dumps({"rules": [
+                {"rule_type": "ip", "target": "203.0.113.0/24", "action": "block"}
+            ]}), encoding="utf-8")
+            snapshot = JsonFilePolicySource(path).fetch()
+            self.assertEqual(len(snapshot.rules), 1)
+            self.assertEqual(snapshot.rules[0].action, "block")
+
+    def test_http_policy_source_requires_https_off_loopback_and_does_not_leak_token(self):
+        with self.assertRaises(ValueError):
+            build_policy_source({"type": "http", "url": "http://192.168.1.1/policy"})
+        with self.assertRaises(ValueError):
+            build_policy_source({"type": "http", "url": "https://user:pass@firewall/policy"})
+        source = build_policy_source({"type": "http", "url": "http://127.0.0.1:8080/policy"})
+        self.assertIsInstance(source, HttpPolicySource)
+
+
+class ConfigTests(unittest.TestCase):
+    def _base_config(self, directory):
+        return {
+            "backend": "opnsense",
+            "opnsense": {
+                "url": "https://opnsense.local",
+                "api_key_env": "KIRA_TEST_KEY",
+                "api_secret_env": "KIRA_TEST_SECRET",
+                "interface": "lan",
+                "source_network": "192.168.50.0/24",
+                "sequence": 1,
+                "state_path": str(Path(directory) / "state.json"),
+            },
+            "policy_source": {"type": "json", "path": str(Path(directory) / "policy.json")},
+            "status_path": str(Path(directory) / "status.json"),
+        }
+
+    def test_loads_opnsense_config_and_rejects_sqlite_policy_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "gateway.json"
+            config_path.write_text(json.dumps(self._base_config(directory)), encoding="utf-8")
+            config = kira_gateway.load_config(config_path)
+            self.assertEqual(config["backend"], "opnsense")
+            self.assertEqual(config["interface"], "lan")
+            self.assertEqual(config["source_network"], "192.168.50.0/24")
+            self.assertEqual(config["sequence"], 1)
+
+            payload = self._base_config(directory)
+            payload["policy_source"] = {"type": "sqlite", "path": "/opt/kira/kira.sqlite3"}
+            config_path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                kira_gateway.load_config(config_path)
+
+            payload = self._base_config(directory)
+            del payload["policy_source"]
+            config_path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                kira_gateway.load_config(config_path)
+
+    def test_opnsense_config_rejects_remote_http_and_requires_absolute_state_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "gateway.json"
+            payload = self._base_config(directory)
+            payload["opnsense"]["url"] = "http://192.168.50.1"
+            config_path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                kira_gateway.load_config(config_path)
+            payload = self._base_config(directory)
+            payload["opnsense"]["state_path"] = "relative-state.json"
+            config_path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                kira_gateway.load_config(config_path)
+
+    def test_legacy_nftables_example_config_still_loads(self):
+        config = kira_gateway.load_config(GATEWAY_DIR / "gateway.example.json")
+        self.assertEqual(config["backend"], "nftables")
+        self.assertNotIn("policy_source", config)
+
+    def test_legacy_sqlite_active_ip_policies_still_works(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "kira.sqlite3"
+            with sqlite3.connect(path) as db:
+                db.execute("CREATE TABLE rules (rule_type TEXT, target TEXT, action TEXT, schedule_enabled INTEGER, schedule_days TEXT, start_time TEXT, end_time TEXT)")
+                db.execute("INSERT INTO rules VALUES ('ip','10.0.0.7/24','block',0,'','','')")
+                db.execute("INSERT INTO rules VALUES ('ip','2001:db8::1','block',0,'','','')")
+                db.execute("INSERT INTO rules VALUES ('domain','example.com','block',0,'','','')")
+            active = kira_gateway.active_ip_policies(path, datetime(2026, 1, 5, 12, 0))
+            self.assertEqual([str(n) for n in active["block"]], ["10.0.0.0/24"])
+            self.assertEqual(active["allow"], [])
+
+
+class BackendTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temp.name)
+        self.state_path = self.directory / "opnsense-state.json"
+        self.client = FakeOPNsenseClient()
+        self.store = StateStore(self.state_path, "https://opnsense.local")
+        self.options = {
+            "interface": "lan",
+            "source_network": "192.168.50.0/24",
+            "sequence": 1,
+            "wan_interface": "OPNsense",
+        }
+        self.backend = OPNsenseBackend(self.client, self.store, self.options)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_first_sync_creates_marked_objects_and_second_sync_is_idempotent(self):
+        from ipaddress import ip_network
+
+        current = policies(allow=[ip_network("192.0.2.0/24")], block=[ip_network("203.0.113.0/24")])
+        result = self.backend.sync(current)
+        self.assertEqual(result["aliases_created"], 2)
+        self.assertEqual(result["rules_created"], 2)
+        self.assertEqual(len(self.client.aliases), 2)
+        self.assertEqual(len(self.client.rules), 2)
+        self.assertEqual(stat.S_IMODE(self.state_path.stat().st_mode), 0o600)
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        owner_id = state["owner_id"]
+        self.assertTrue(all(entry["uuid"] in self.client.aliases for entry in state["aliases"].values()))
+        for alias in self.client.aliases.values():
+            self.assertEqual(alias["name"] in ALIAS_NAMES.values(), True)
+            self.assertTrue(alias["description"].startswith(f"KIRA managed [{owner_id}]"))
+        allow_rule = next(rule for rule in self.client.rules.values() if rule["destination_net"] == ALIAS_NAMES["allow"])
+        block_rule = next(rule for rule in self.client.rules.values() if rule["destination_net"] == ALIAS_NAMES["block"])
+        self.assertEqual(allow_rule["action"], "pass")
+        self.assertEqual(block_rule["action"], "block")
+        self.assertEqual(int(block_rule["sequence"]), 1)
+        self.assertEqual(int(allow_rule["sequence"]), 2)
+        self.assertEqual(allow_rule["source_net"], "192.168.50.0/24")
+        self.assertEqual(allow_rule["interface"], "lan")
+        self.assertIn(("reconfigure_aliases",), self.client.calls)
+        self.assertIn(("apply_filter",), self.client.calls)
+        self.assertNotIn("secret", self.state_path.read_text(encoding="utf-8").lower())
+
+        self.client.calls.clear()
+        result = self.backend.sync(current)
+        self.assertEqual(result["aliases_created"] + result["aliases_updated"], 0)
+        self.assertEqual(result["rules_created"] + result["rules_updated"], 0)
+        self.assertEqual(self.client.write_calls(), [])
+
+    def test_alias_change_updates_only_alias_and_reconfigures(self):
+        from ipaddress import ip_network
+
+        self.backend.sync(policies(block=[ip_network("203.0.113.0/24")]))
+        self.client.calls.clear()
+        result = self.backend.sync(policies(block=[ip_network("198.51.100.0/24")]))
+        self.assertEqual(result["aliases_updated"], 1)
+        self.assertEqual(result["rules_updated"], 0)
+        writes = self.client.write_calls()
+        self.assertEqual([call[0] for call in writes], ["set_alias", "reconfigure_aliases"])
+        block_alias = next(alias for alias in self.client.aliases.values() if alias["name"] == ALIAS_NAMES["block"])
+        self.assertEqual(block_alias["content"], "198.51.100.0/24")
+
+    def test_refuses_to_overwrite_foreign_alias_with_same_name(self):
+        self.client.aliases["foreign-uuid"] = {
+            "name": ALIAS_NAMES["allow"],
+            "type": "network",
+            "content": "10.0.0.0/8",
+            "description": "Created by someone else",
+            "enabled": "1",
+        }
+        with self.assertRaises(OwnershipError):
+            self.backend.sync(policies())
+        self.assertEqual(self.client.write_calls(), [])
+        self.assertEqual(self.client.aliases["foreign-uuid"]["content"], "10.0.0.0/8")
+        self.assertFalse(self.state_path.exists())
+
+    def test_tracked_uuid_pointing_at_foreign_object_blocks_all_writes(self):
+        self.state_path.write_text(json.dumps({
+            "version": 1,
+            "owner_id": "our-owner",
+            "url": "https://opnsense.local",
+            "aliases": {"allow": {"uuid": "foreign-alias", "name": ALIAS_NAMES["allow"]}},
+            "rules": {},
+        }), encoding="utf-8")
+        self.client.aliases["foreign-alias"] = {
+            "name": ALIAS_NAMES["allow"],
+            "type": "network",
+            "content": "10.0.0.0/8",
+            "description": "Not ours",
+            "enabled": "1",
+        }
+        with self.assertRaises(OwnershipError):
+            self.backend.sync(policies())
+        self.assertEqual(self.client.write_calls(), [])
+        self.assertEqual(len(self.client.aliases), 1)
+        self.assertEqual(len(self.client.rules), 0)
+
+    def test_stop_deletes_only_tracked_objects_and_preserves_foreign_ones(self):
+        from ipaddress import ip_network
+
+        self.backend.sync(policies(block=[ip_network("203.0.113.0/24")]))
+        foreign_alias_uuid = self.client.add_alias({
+            "name": "USER_ALIAS",
+            "type": "network",
+            "content": "10.0.0.0/8",
+            "description": "User managed",
+            "enabled": "1",
+        })
+        foreign_rule_uuid = self.client.add_rule({
+            "enabled": "1", "action": "pass", "interface": "lan",
+            "ipprotocol": "inet", "protocol": "any",
+            "source_net": "any", "destination_net": "any", "descr": "User rule",
+        })
+        self.client.calls.clear()
+        result = self.backend.stop()
+        self.assertEqual(result["aliases_deleted"], 2)
+        self.assertEqual(result["rules_deleted"], 2)
+        self.assertEqual(set(self.client.aliases), {foreign_alias_uuid})
+        self.assertEqual(set(self.client.rules), {foreign_rule_uuid})
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.assertEqual(state["aliases"], {})
+        self.assertEqual(state["rules"], {})
+        self.assertNotIn(("del_alias", foreign_alias_uuid), self.client.calls)
+        self.assertNotIn(("del_rule", foreign_rule_uuid), self.client.calls)
+        self.assertIn(("apply_filter",), self.client.calls)
+        self.assertIn(("reconfigure_aliases",), self.client.calls)
+
+    def test_stop_never_deletes_foreign_object_referenced_by_state(self):
+        self.state_path.write_text(json.dumps({
+            "version": 1,
+            "owner_id": "our-owner",
+            "url": "https://opnsense.local",
+            "aliases": {"allow": {"uuid": "foreign-alias", "name": ALIAS_NAMES["allow"]}},
+            "rules": {"block": {"uuid": "foreign-rule", "name": "x"}},
+        }), encoding="utf-8")
+        self.client.aliases["foreign-alias"] = {
+            "name": ALIAS_NAMES["allow"], "type": "network", "content": "",
+            "description": "Not ours", "enabled": "1",
+        }
+        self.client.rules["foreign-rule"] = {
+            "descr": "Not ours", "enabled": "1", "action": "block",
+        }
+        with self.assertRaises(OwnershipError):
+            self.backend.stop()
+        self.assertEqual(self.client.write_calls(), [])
+
+    def test_status_tracks_managed_objects_and_ownership(self):
+        from ipaddress import ip_network
+
+        current = policies(block=[ip_network("203.0.113.0/24")])
+        self.assertFalse(self.backend.status(current)["active"])
+        self.backend.sync(current)
+        status = self.backend.status(current)
+        self.assertTrue(status["active"])
+        self.assertTrue(status["filter_table"])
+        self.assertTrue(status["ownership_ok"])
+        self.assertEqual(status["active_ip_block_rules"], 1)
+        # A foreign description on a tracked object is reported, not treated as active.
+        next(iter(self.client.aliases.values()))["description"] = "tampered"
+        status = self.backend.status(current)
+        self.assertFalse(status["active"])
+        self.assertFalse(status["ownership_ok"])
+        self.assertTrue(status["errors"])
+
+    def test_plan_does_not_include_credentials_or_make_network_calls(self):
+        policy_path = self.directory / "policy.json"
+        policy_path.write_text(json.dumps({"rules": [
+            {"rule_type": "ip", "target": "203.0.113.0/24", "action": "block"}
+        ]}), encoding="utf-8")
+        config = {
+            "backend": "opnsense",
+            "opnsense": {
+                "url": "https://opnsense.local",
+                "api_key": "super-secret-key",
+                "api_secret": "super-secret-value",
+                "verify_tls": True,
+                "ca_file": None,
+                "interface": "lan",
+                "source_network": "192.168.50.0/24",
+                "timeout": 15.0,
+                "sequence": 1,
+            },
+            "interface": "lan",
+            "source_network": "192.168.50.0/24",
+            "sequence": 1,
+            "wan_interface": "OPNsense",
+            "state_path": self.state_path,
+            "status_path": self.directory / "status.json",
+            "policy_source": {"type": "json", "path": str(policy_path)},
+        }
+        planned = kira_gateway.opnsense_plan(config)
+        rendered = json.dumps(planned)
+        self.assertIn(ALIAS_NAMES["block"], rendered)
+        self.assertNotIn("super-secret", rendered)
+
+
+class ClientTests(unittest.TestCase):
+    class FakeResponse:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def read(self, limit=-1):
+            return json.dumps(self.payload).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def test_client_uses_basic_auth_and_redacts_secret_in_repr(self):
+        client = OPNsenseClient("https://opnsense.local", "key", "secret", verify_tls=False)
+        self.assertNotIn("secret", repr(client))
+        captured = {}
+
+        def fake_urlopen(request, timeout=None, context=None):
+            captured["url"] = request.full_url
+            captured["headers"] = dict(request.header_items())
+            return self.FakeResponse({"rows": [{"uuid": "u1", "name": "KIRA_ALLOW_V4"}]})
+
+        with patch.object(opnsense, "urlopen", fake_urlopen):
+            rows = client.search_aliases()
+        self.assertEqual(captured["url"], "https://opnsense.local/api/firewall/alias/searchItem")
+        expected = "Basic " + base64.b64encode(b"key:secret").decode()
+        self.assertEqual(captured["headers"]["Authorization"], expected)
+        self.assertEqual(rows[0]["uuid"], "u1")
+
+    def test_client_returns_none_for_missing_object_and_reports_validation_failures(self):
+        from urllib.error import HTTPError
+
+        client = OPNsenseClient("https://opnsense.local", "key", "secret", verify_tls=False)
+
+        def raise_404(request, timeout=None, context=None):
+            raise HTTPError(request.full_url, 404, "Not Found", {}, None)
+
+        with patch.object(opnsense, "urlopen", raise_404):
+            self.assertIsNone(client.get_alias("missing"))
+
+        def failed_add(request, timeout=None, context=None):
+            return self.FakeResponse({"result": "failed", "validations": {"alias.name": "exists"}})
+
+        with patch.object(opnsense, "urlopen", failed_add):
+            with self.assertRaises(OPNsenseError):
+                client.add_alias({"name": "x"})
+
+
+if __name__ == "__main__":
+    unittest.main()

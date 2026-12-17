@@ -1,0 +1,13 @@
+[Unit]
+Description=Refresh scheduled KIRA IP rules in OPNsense every minute
+Requires=kira-opnsense.service
+After=kira-opnsense.service
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=1min
+Persistent=true
+Unit=kira-opnsense-sync.service
+
+[Install]
+WantedBy=timers.target
