@@ -63,6 +63,13 @@ class FakeOPNsenseClient:
             for object_uuid, item in sorted(self.aliases.items())
         ]
 
+    def search_rules(self):
+        self.calls.append(("search_rules",))
+        return [
+            {"uuid": object_uuid, **dict(item)}
+            for object_uuid, item in sorted(self.rules.items())
+        ]
+
     def get_alias(self, object_uuid):
         self.calls.append(("get_alias", object_uuid))
         item = self.aliases.get(object_uuid)
@@ -285,12 +292,13 @@ class BackendTests(unittest.TestCase):
         block_rule = next(rule for rule in self.client.rules.values() if rule["destination_net"] == ALIAS_NAMES["block"])
         self.assertEqual(allow_rule["action"], "pass")
         self.assertEqual(block_rule["action"], "block")
-        self.assertEqual(int(block_rule["sequence"]), 1)
-        self.assertEqual(int(allow_rule["sequence"]), 2)
+        self.assertEqual(int(allow_rule["sequence"]), 1)
+        self.assertEqual(int(block_rule["sequence"]), 2)
         self.assertEqual(allow_rule["source_net"], "192.168.50.0/24")
         self.assertEqual(allow_rule["interface"], "lan")
         self.assertIn(("reconfigure_aliases",), self.client.calls)
-        self.assertIn(("apply_filter",), self.client.calls)
+        self.assertEqual([call[0] for call in self.client.write_calls()].count("reconfigure_aliases"), 1)
+        self.assertNotIn(("apply_filter",), self.client.calls)
         self.assertNotIn("secret", self.state_path.read_text(encoding="utf-8").lower())
 
         self.client.calls.clear()
@@ -321,7 +329,8 @@ class BackendTests(unittest.TestCase):
             "enabled": "1",
         }
         with self.assertRaises(OwnershipError):
-            self.backend.sync(policies())
+            from ipaddress import ip_network
+            self.backend.sync(policies(allow=[ip_network("192.0.2.0/24")]))
         self.assertEqual(self.client.write_calls(), [])
         self.assertEqual(self.client.aliases["foreign-uuid"]["content"], "10.0.0.0/8")
         self.assertFalse(self.state_path.exists())
@@ -365,8 +374,8 @@ class BackendTests(unittest.TestCase):
         })
         self.client.calls.clear()
         result = self.backend.stop()
-        self.assertEqual(result["aliases_deleted"], 2)
-        self.assertEqual(result["rules_deleted"], 2)
+        self.assertEqual(result["aliases_deleted"], 1)
+        self.assertEqual(result["rules_deleted"], 1)
         self.assertEqual(set(self.client.aliases), {foreign_alias_uuid})
         self.assertEqual(set(self.client.rules), {foreign_rule_uuid})
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
@@ -444,6 +453,119 @@ class BackendTests(unittest.TestCase):
         rendered = json.dumps(planned)
         self.assertIn(ALIAS_NAMES["block"], rendered)
         self.assertNotIn("super-secret", rendered)
+
+    def test_apply_policy_creates_and_marks_active_ipv4_objects_once(self):
+        rules = [normalize_rule({
+            "rule_type": "ip", "target": "203.0.113.0/24", "action": "block",
+        })]
+        result = self.backend.apply_policy(rules, datetime(2026, 1, 5, 12, 0))
+        self.assertEqual(result["aliases_created"], 1)
+        self.assertEqual(result["rules_created"], 1)
+        writes = self.client.write_calls()
+        self.assertEqual([call[0] for call in writes].count("reconfigure_aliases"), 1)
+        self.assertNotIn("apply_filter", [call[0] for call in writes])
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        for alias in self.client.aliases.values():
+            self.assertTrue(alias["name"].startswith("KIRA_"))
+            self.assertIn(state["owner_id"], alias["description"])
+        for rule in self.client.rules.values():
+            self.assertIn(state["owner_id"], rule["descr"])
+
+    def test_apply_policy_updates_only_changed_managed_objects(self):
+        first = [normalize_rule({
+            "rule_type": "ip", "target": "203.0.113.0/24", "action": "block",
+        })]
+        second = [normalize_rule({
+            "rule_type": "ip", "target": "198.51.100.0/24", "action": "block",
+        })]
+        self.backend.apply_policy(first)
+        self.client.calls.clear()
+        result = self.backend.apply_policy(second)
+        self.assertEqual(result["aliases_updated"], 1)
+        self.assertEqual(result["rules_updated"], 0)
+        writes = self.client.write_calls()
+        self.assertEqual([call[0] for call in writes], ["set_alias", "reconfigure_aliases"])
+        self.assertEqual(next(iter(self.client.aliases.values()))["content"], "198.51.100.0/24")
+
+    def test_apply_policy_deletes_objects_when_schedule_becomes_inactive(self):
+        active = [normalize_rule({
+            "rule_type": "ip", "target": "203.0.113.0/24", "action": "block",
+            "schedule_enabled": True, "schedule_days": ["mon"],
+            "start_time": "08:00", "end_time": "09:00",
+        })]
+        self.backend.apply_policy(active, datetime(2026, 1, 5, 8, 30))
+        self.client.calls.clear()
+        result = self.backend.apply_policy(active, datetime(2026, 1, 5, 9, 0))
+        self.assertEqual(result["aliases_deleted"], 1)
+        self.assertEqual(result["rules_deleted"], 1)
+        self.assertEqual(self.client.aliases, {})
+        self.assertEqual(self.client.rules, {})
+        self.assertEqual([call[0] for call in self.client.write_calls()].count("reconfigure_aliases"), 1)
+
+    def test_apply_policy_noop_does_not_write(self):
+        rules = [normalize_rule({
+            "rule_type": "ip", "target": "203.0.113.0/24", "action": "block",
+        })]
+        self.backend.apply_policy(rules)
+        self.client.calls.clear()
+        result = self.backend.apply_policy(rules)
+        self.assertEqual(result["aliases_created"] + result["aliases_updated"] + result["aliases_deleted"], 0)
+        self.assertEqual(result["rules_created"] + result["rules_updated"] + result["rules_deleted"], 0)
+        self.assertEqual(self.client.write_calls(), [])
+
+    def test_apply_failure_rolls_back_and_reports_restoration(self):
+        rules = [normalize_rule({
+            "rule_type": "ip", "target": "203.0.113.0/24", "action": "block",
+        })]
+        original_reconfigure = self.client.reconfigure_aliases
+        reconfigure_calls = 0
+
+        def fail_once():
+            nonlocal reconfigure_calls
+            reconfigure_calls += 1
+            if reconfigure_calls == 1:
+                self.client.calls.append(("reconfigure_aliases_failed",))
+                raise OPNsenseError("simulated apply failure")
+            original_reconfigure()
+
+        self.client.reconfigure_aliases = fail_once
+        with self.assertRaisesRegex(opnsense.ReconciliationError, "previous policy was restored"):
+            self.backend.apply_policy(rules)
+        self.assertEqual(self.client.aliases, {})
+        self.assertEqual(self.client.rules, {})
+        self.assertEqual(reconfigure_calls, 2)
+
+    def test_foreign_objects_are_untouched_and_plan_is_read_only(self):
+        foreign_uuid = "foreign-alias"
+        self.client.aliases[foreign_uuid] = {
+            "name": ALIAS_NAMES["block"], "type": "network",
+            "content": "10.0.0.0/8", "description": "User maintained", "enabled": "1",
+        }
+        desired = [normalize_rule({
+            "rule_type": "ip", "target": "203.0.113.0/24", "action": "block",
+        })]
+        with self.assertRaises(OwnershipError):
+            self.backend.apply_policy(desired)
+        self.assertEqual(self.client.aliases[foreign_uuid]["content"], "10.0.0.0/8")
+        self.assertEqual(self.client.write_calls(), [])
+        # A plan of a fresh policy describes intended changes without mutation.
+        self.client.aliases.pop(foreign_uuid)
+        plan = self.backend.plan(desired)
+        self.assertIn("CREATE alias KIRA_BLOCK_V4", plan)
+        self.assertIn("CREATE firewall rule block", plan)
+        self.assertEqual(self.client.write_calls(), [])
+
+    def test_allow_destinations_are_excluded_from_block_alias(self):
+        from ipaddress import ip_network
+
+        current = policies(
+            allow=[ip_network("203.0.113.0/25")],
+            block=[ip_network("203.0.113.0/24")],
+        )
+        self.backend.sync(current)
+        block_alias = next(alias for alias in self.client.aliases.values() if alias["name"] == ALIAS_NAMES["block"])
+        self.assertEqual(block_alias["content"], "203.0.113.128/25")
+        self.assertEqual(int(next(rule for rule in self.client.rules.values() if rule["action"] == "pass")["sequence"]), 1)
 
 
 class ClientTests(unittest.TestCase):

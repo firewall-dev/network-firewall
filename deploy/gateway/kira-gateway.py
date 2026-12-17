@@ -371,7 +371,7 @@ def build_opnsense_backend(config):
 def opnsense_apply(config, action="apply"):
     snapshot, policies = policy_snapshot(config)
     backend = build_opnsense_backend(config)
-    result = backend.sync(policies)
+    result = backend.apply_policy(snapshot.rules)
     status = backend.status_after_sync(policies, result)
     write_status_value(config, status)
     return policies, result
@@ -424,7 +424,7 @@ def opnsense_plan(config):
             "interface": config["interface"],
             "source_network": config["source_network"],
             "sequence": config.get("sequence"),
-        }),
+        }, policies),
         "active_ip_allow_networks": len(policies["allow"]),
         "active_ip_block_networks": len(policies["block"]),
     }

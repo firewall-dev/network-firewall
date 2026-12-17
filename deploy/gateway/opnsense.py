@@ -6,6 +6,8 @@ host, and every object created carries a marker with this agent's random owner
 id.  Foreign objects are never adopted, overwritten, or deleted.
 """
 from datetime import datetime
+import copy
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -13,6 +15,7 @@ import tempfile
 import uuid as uuid_module
 
 from opnsense_client import OPNsenseClient, OPNsenseAPIError as OPNsenseError
+from policy import active_policies_from_rules
 
 
 OWNER_MARKER = "KIRA managed"
@@ -22,6 +25,10 @@ STATE_VERSION = 1
 
 class OwnershipError(OPNsenseError):
     """Raised when an OPNsense object is not owned by this KIRA agent."""
+
+
+class ReconciliationError(OPNsenseError):
+    """A policy change failed and includes the outcome of its rollback."""
 
 
 def owner_marker(owner_id):
@@ -129,21 +136,56 @@ class StateStore:
 
 def desired_aliases(owner_id, policies):
     aliases = {}
+    effective = _effective_policy_networks(policies)
     for action in ("allow", "block"):
+        if not effective[action]:
+            continue
         aliases[action] = {
             "name": ALIAS_NAMES[action],
             "type": "network",
-            "content": "\n".join(str(network) for network in policies[action]),
+            "content": "\n".join(str(network) for network in effective[action]),
             "description": description_for(owner_id, f"{action} IPv4 destinations"),
             "enabled": "1",
         }
     return aliases
 
 
-def desired_rules(owner_id, options):
+def _effective_policy_networks(policies):
+    def ipv4(values):
+        networks = (ipaddress.ip_network(value, strict=False) for value in values)
+        return list(ipaddress.collapse_addresses(network for network in networks if network.version == 4))
+
+    allow = ipv4(policies.get("allow", ()))
+    block = ipv4(policies.get("block", ()))
+    effective_block = []
+    for network in block:
+        fragments = [network]
+        for allowed in allow:
+            next_fragments = []
+            for fragment in fragments:
+                if allowed.supernet_of(fragment) or allowed == fragment:
+                    continue
+                if fragment.supernet_of(allowed):
+                    next_fragments.extend(fragment.address_exclude(allowed))
+                else:
+                    next_fragments.append(fragment)
+            fragments = next_fragments
+        effective_block.extend(fragments)
+    return {
+        "allow": sorted(allow, key=lambda item: (int(item.network_address), item.prefixlen)),
+        "block": sorted(ipaddress.collapse_addresses(effective_block), key=lambda item: (int(item.network_address), item.prefixlen)),
+    }
+
+
+def desired_rules(owner_id, options, policies=None):
     rules = {}
+    if policies is None:
+        actions = ("allow", "block")
+    else:
+        effective = _effective_policy_networks(policies)
+        actions = tuple(action for action in ("allow", "block") if effective[action])
     base_sequence = options.get("sequence")
-    for index, action in enumerate(("block", "allow")):
+    for index, action in enumerate(actions):
         rule = {
             "enabled": "1",
             "action": "block" if action == "block" else "pass",
@@ -227,121 +269,278 @@ class OPNsenseBackend:
             state = self.state_store.new_state()
         return state
 
+    @staticmethod
+    def _coerce_policies(value, now=None):
+        if isinstance(value, dict) and "allow" in value and "block" in value:
+            return _effective_policy_networks(value)
+        return _effective_policy_networks(active_policies_from_rules(value, now))
+
+    @staticmethod
+    def _row_marker(row, kind):
+        key = "description" if kind == "alias" else "descr"
+        return row.get(key) or row.get("description") or row.get("descr")
+
+    @staticmethod
+    def _entry(kind, object_uuid, value):
+        label = value.get("name") if kind == "alias" else value.get("descr")
+        return {"uuid": object_uuid, "name": str(label or "")}
+
+    def _build_reconciliation(self, policies, state):
+        """Read current objects and return a deterministic, write-free diff."""
+        owner_id = state["owner_id"]
+        desired_alias = desired_aliases(owner_id, policies)
+        desired_rule = desired_rules(owner_id, self.options, policies)
+        alias_rows = self.client.search_aliases()
+        rule_rows = self.client.search_rules()
+        alias_by_uuid = {row.get("uuid"): row for row in alias_rows if isinstance(row, dict) and row.get("uuid")}
+        rule_by_uuid = {row.get("uuid"): row for row in rule_rows if isinstance(row, dict) and row.get("uuid")}
+        current_aliases = {}
+        current_rules = {}
+
+        # A state-file UUID is never trusted on its own. Re-read every tracked
+        # object and verify the marker before it can be changed or removed.
+        for action, entry in list(state["aliases"].items()):
+            current = self.client.get_alias(entry["uuid"])
+            if current is None:
+                state["aliases"].pop(action)
+                continue
+            _verify_owned_alias(current, owner_id)
+            current_aliases[action] = current
+            alias_by_uuid[entry["uuid"]] = current
+        for action, entry in list(state["rules"].items()):
+            current = self.client.get_rule(entry["uuid"])
+            if current is None:
+                state["rules"].pop(action)
+                continue
+            _verify_owned_rule(current, owner_id)
+            current_rules[action] = current
+            rule_by_uuid[entry["uuid"]] = current
+
+        owned_alias_rows = {
+            object_uuid: row for object_uuid, row in alias_by_uuid.items()
+            if _is_owned(self._row_marker(row, "alias"), owner_id)
+        }
+        owned_rule_rows = {
+            object_uuid: row for object_uuid, row in rule_by_uuid.items()
+            if _is_owned(self._row_marker(row, "rule"), owner_id)
+        }
+
+        # Adopt an already-created, correctly marked object if the local ledger
+        # missed its UUID (for example, after interruption while saving state).
+        for action, desired in desired_alias.items():
+            if action in current_aliases:
+                continue
+            matches = sorted(
+                (row for row in owned_alias_rows.values() if row.get("name") == desired["name"]),
+                key=lambda row: row["uuid"],
+            )
+            if matches:
+                row = matches[0]
+                current = self.client.get_alias(row["uuid"]) or row
+                _verify_owned_alias(current, owner_id)
+                current_aliases[action] = current
+                state["aliases"][action] = self._entry("alias", row["uuid"], current)
+            else:
+                conflict = next((row for row in alias_by_uuid.values() if row.get("name") == desired["name"]), None)
+                if conflict is not None:
+                    raise OwnershipError(
+                        f"OPNsense alias {desired['name']!r} already exists without this agent's ownership marker; refusing to change it"
+                    )
+
+        for action, desired in desired_rule.items():
+            if action in current_rules:
+                continue
+            matches = sorted(
+                (row for row in owned_rule_rows.values() if row.get("descr") == desired["descr"]),
+                key=lambda row: row["uuid"],
+            )
+            if matches:
+                row = matches[0]
+                current = self.client.get_rule(row["uuid"]) or row
+                _verify_owned_rule(current, owner_id)
+                current_rules[action] = current
+                state["rules"][action] = self._entry("rule", row["uuid"], current)
+            else:
+                conflict = next((row for row in rule_by_uuid.values() if row.get("descr") == desired["descr"]), None)
+                if conflict is not None:
+                    raise OwnershipError("An OPNsense filter rule conflicts with a KIRA-managed rule name; refusing to change it")
+
+        selected_alias_ids = {entry["uuid"] for action, entry in state["aliases"].items() if action in desired_alias and action in current_aliases}
+        selected_rule_ids = {entry["uuid"] for action, entry in state["rules"].items() if action in desired_rule and action in current_rules}
+        operations = []
+        for action in ("allow", "block"):
+            desired = desired_alias.get(action)
+            current = current_aliases.get(action)
+            entry = state["aliases"].get(action)
+            if desired is not None and current is None:
+                operations.append({"kind": "alias", "action": action, "verb": "create", "before": None, "after": desired, "uuid": None})
+            elif desired is not None and _alias_differs(current, desired):
+                operations.append({"kind": "alias", "action": action, "verb": "update", "before": current, "after": desired, "uuid": entry["uuid"]})
+
+        for action in ("allow", "block"):
+            desired = desired_rule.get(action)
+            current = current_rules.get(action)
+            entry = state["rules"].get(action)
+            if desired is not None and current is None:
+                operations.append({"kind": "rule", "action": action, "verb": "create", "before": None, "after": desired, "uuid": None})
+            elif desired is not None and _rule_differs(current, desired):
+                operations.append({"kind": "rule", "action": action, "verb": "update", "before": current, "after": desired, "uuid": entry["uuid"]})
+
+        # Delete filter rules before aliases because OPNsense refuses to remove
+        # aliases that remain referenced by a firewall rule.
+        for object_uuid, row in owned_rule_rows.items():
+            if object_uuid not in selected_rule_ids:
+                current = self.client.get_rule(object_uuid) or row
+                _verify_owned_rule(current, owner_id)
+                operations.append({"kind": "rule", "action": "obsolete", "verb": "delete", "before": current, "after": None, "uuid": object_uuid})
+        for object_uuid, row in owned_alias_rows.items():
+            if object_uuid not in selected_alias_ids:
+                current = self.client.get_alias(object_uuid) or row
+                _verify_owned_alias(current, owner_id)
+                operations.append({"kind": "alias", "action": "obsolete", "verb": "delete", "before": current, "after": None, "uuid": object_uuid})
+
+        target_state = copy.deepcopy(state)
+        target_state["aliases"] = {
+            action: self._entry("alias", state["aliases"][action]["uuid"], desired)
+            for action, desired in desired_alias.items()
+            if action in state["aliases"]
+        }
+        target_state["rules"] = {
+            action: self._entry("rule", state["rules"][action]["uuid"], desired)
+            for action, desired in desired_rule.items()
+            if action in state["rules"]
+        }
+        return operations, target_state
+
+    @staticmethod
+    def _operation_label(operation):
+        kind = "firewall rule" if operation["kind"] == "rule" else "alias"
+        label = operation["action"]
+        if operation["kind"] == "alias" and operation["after"] is not None:
+            label = operation["after"]["name"]
+        return f"{operation['verb'].upper()} {kind} {label}"
+
+    def plan(self, policies):
+        """Return a human-readable current-vs-desired diff without API writes."""
+        policies = self._coerce_policies(policies)
+        stored = self.state_store.load()
+        state = copy.deepcopy(stored) if stored is not None else self.state_store.new_state()
+        operations, _ = self._build_reconciliation(policies, state)
+        if not operations:
+            return "No OPNsense changes required."
+        return "OPNsense policy plan:\n" + "\n".join(f"- {self._operation_label(operation)}" for operation in operations)
+
+    def apply_policy(self, rules, now=None):
+        """Evaluate schedules and reconcile the active IPv4 policy set."""
+        return self.sync(self._coerce_policies(rules, now))
+
     def apply(self, policies):
         return self.sync(policies)
 
     def sync(self, policies):
-        state = self._load_or_create_state()
-        owner_id = state["owner_id"]
-        aliases = desired_aliases(owner_id, policies)
-        rules = desired_rules(owner_id, self.options)
+        policies = self._coerce_policies(policies)
+        original = self.state_store.load()
+        state = copy.deepcopy(original) if original is not None else self.state_store.new_state()
+        operations, proposed = self._build_reconciliation(policies, state)
+        pending_alias = bool(state.get("pending_alias_reconfigure"))
+        pending_filter = bool(state.get("pending_filter_apply"))
+        result = {"aliases_created": 0, "aliases_updated": 0, "aliases_deleted": 0,
+                  "rules_created": 0, "rules_updated": 0, "rules_deleted": 0}
+        applied = []
+        commit_kinds = {operation["kind"] for operation in operations}
+        if pending_alias:
+            commit_kinds.add("alias")
+        if pending_filter:
+            commit_kinds.add("rule")
 
-        # Preflight: verify every tracked object still exists and is ours before
-        # making any change.  A foreign object must block all writes.
-        existing_aliases = {}
-        existing_rules = {}
-        missing_entries = False
-        for action in ("allow", "block"):
-            entry = state["aliases"].get(action)
-            if not entry:
-                continue
-            current = self.client.get_alias(entry["uuid"])
-            if current is None:
-                state["aliases"].pop(action)
-                missing_entries = True
-                continue
-            _verify_owned_alias(current, owner_id)
-            existing_aliases[action] = current
-        for action in ("allow", "block"):
-            entry = state["rules"].get(action)
-            if not entry:
-                continue
-            current = self.client.get_rule(entry["uuid"])
-            if current is None:
-                state["rules"].pop(action)
-                missing_entries = True
-                continue
-            _verify_owned_rule(current, owner_id)
-            existing_rules[action] = current
+        try:
+            for operation in operations:
+                kind, verb, action = operation["kind"], operation["verb"], operation["action"]
+                if kind == "alias":
+                    if verb == "create":
+                        object_uuid = self.client.add_alias(operation["after"])
+                        operation["uuid"] = object_uuid
+                        proposed["aliases"][action] = self._entry("alias", object_uuid, operation["after"])
+                    elif verb == "update":
+                        self.client.set_alias(operation["uuid"], operation["after"])
+                        proposed["aliases"][action] = self._entry("alias", operation["uuid"], operation["after"])
+                    else:
+                        self.client.del_alias(operation["uuid"])
+                else:
+                    if verb == "create":
+                        object_uuid = self.client.add_rule(operation["after"])
+                        operation["uuid"] = object_uuid
+                        proposed["rules"][action] = self._entry("rule", object_uuid, operation["after"])
+                    elif verb == "update":
+                        self.client.set_rule(operation["uuid"], operation["after"])
+                        proposed["rules"][action] = self._entry("rule", operation["uuid"], operation["after"])
+                    else:
+                        self.client.del_rule(operation["uuid"])
+                applied.append(operation)
+                plural = "aliases" if kind == "alias" else "rules"
+                result[f"{plural}_{'created' if verb == 'create' else 'updated' if verb == 'update' else 'deleted'}"] += 1
 
-        # Check alias names against foreign objects before creating anything.
-        listed_aliases = self.client.search_aliases()
-        names_to_uuids = {}
-        for row in listed_aliases:
-            if isinstance(row, dict) and isinstance(row.get("name"), str):
-                names_to_uuids[row["name"]] = row.get("uuid")
-        tracked_uuids = {entry["uuid"] for entry in state["aliases"].values()}
-        for action in ("allow", "block"):
-            if action in existing_aliases:
-                continue
-            wanted_name = aliases[action]["name"]
-            conflict = names_to_uuids.get(wanted_name)
-            if conflict and conflict not in tracked_uuids:
-                raise OwnershipError(
-                    f"OPNsense alias {wanted_name!r} already exists and was not created by this KIRA agent; refusing to overwrite it"
-                )
-
-        result = {
-            "aliases_created": 0,
-            "aliases_updated": 0,
-            "rules_created": 0,
-            "rules_updated": 0,
-            "aliases_deleted": 0,
-            "rules_deleted": 0,
-        }
-        if missing_entries:
-            self.state_store.save(state)
-
-        alias_changed = False
-        for action in ("allow", "block"):
-            desired = aliases[action]
-            entry = state["aliases"].get(action)
-            if entry and action in existing_aliases:
-                if _alias_differs(existing_aliases[action], desired):
-                    state["pending_alias_reconfigure"] = True
-                    self.state_store.save(state)
-                    self.client.set_alias(entry["uuid"], desired)
-                    result["aliases_updated"] += 1
-                    alias_changed = True
+            # Alias reconfigure also reloads the filter while skipping the
+            # alias phase, then refreshes aliases. One endpoint commits both
+            # kinds of changes when aliases changed.
+            if "alias" in commit_kinds:
+                self.client.reconfigure_aliases()
+            elif "rule" in commit_kinds:
+                self.client.apply_filter()
+            proposed["pending_alias_reconfigure"] = False
+            proposed["pending_filter_apply"] = False
+            if original is None or proposed != original or operations:
+                self.state_store.save(proposed)
+        except Exception as error:
+            rollback_errors = self._rollback(applied, original, operations)
+            message = f"OPNsense policy reconciliation failed: {error}"
+            if rollback_errors:
+                message += "; rollback was incomplete: " + "; ".join(rollback_errors)
             else:
-                object_uuid = self.client.add_alias(desired)
-                state["aliases"][action] = {"uuid": object_uuid, "name": desired["name"]}
-                state["pending_alias_reconfigure"] = True
-                self.state_store.save(state)
-                result["aliases_created"] += 1
-                alias_changed = True
-        if alias_changed or state.get("pending_alias_reconfigure"):
-            self.client.reconfigure_aliases()
-            state["pending_alias_reconfigure"] = False
-            self.state_store.save(state)
-
-        rule_changed = False
-        for action in ("allow", "block"):
-            desired = rules[action]
-            entry = state["rules"].get(action)
-            if entry and action in existing_rules:
-                if _rule_differs(existing_rules[action], desired):
-                    state["pending_filter_apply"] = True
-                    self.state_store.save(state)
-                    self.client.set_rule(entry["uuid"], desired)
-                    result["rules_updated"] += 1
-                    rule_changed = True
-            else:
-                object_uuid = self.client.add_rule(desired)
-                state["rules"][action] = {"uuid": object_uuid, "name": desired["descr"]}
-                state["pending_filter_apply"] = True
-                self.state_store.save(state)
-                result["rules_created"] += 1
-                rule_changed = True
-        if rule_changed or state.get("pending_filter_apply"):
-            self.client.apply_filter()
-            state["pending_filter_apply"] = False
-            self.state_store.save(state)
+                message += "; previous policy was restored"
+            raise ReconciliationError(message) from error
 
         result["active"] = True
-        result["managed_aliases"] = {key: value["uuid"] for key, value in state["aliases"].items()}
-        result["managed_rules"] = {key: value["uuid"] for key, value in state["rules"].items()}
+        result["managed_aliases"] = {key: value["uuid"] for key, value in proposed["aliases"].items()}
+        result["managed_rules"] = {key: value["uuid"] for key, value in proposed["rules"].items()}
         return result
+
+    def _rollback(self, applied, original, operations):
+        rollback_state = copy.deepcopy(original) if original is not None else self.state_store.new_state()
+        errors = []
+        touched = set()
+        for operation in reversed(applied):
+            kind = operation["kind"]
+            try:
+                if operation["verb"] == "create":
+                    if operation.get("uuid"):
+                        (self.client.del_alias if kind == "alias" else self.client.del_rule)(operation["uuid"])
+                    touched.add(kind)
+                elif operation["verb"] == "update":
+                    (self.client.set_alias if kind == "alias" else self.client.set_rule)(operation["uuid"], operation["before"])
+                    touched.add(kind)
+                else:
+                    object_uuid = (self.client.add_alias if kind == "alias" else self.client.add_rule)(operation["before"])
+                    touched.add(kind)
+                    if operation["action"] in rollback_state["aliases" if kind == "alias" else "rules"]:
+                        rollback_state["aliases" if kind == "alias" else "rules"][operation["action"]] = self._entry(kind, object_uuid, operation["before"])
+            except Exception as rollback_error:
+                errors.append(f"restore {kind} {operation['action']}: {rollback_error}")
+        try:
+            if "alias" in touched:
+                self.client.reconfigure_aliases()
+            elif "rule" in touched:
+                self.client.apply_filter()
+        except Exception as rollback_error:
+            errors.append(f"reapply restored policy: {rollback_error}")
+        if errors:
+            rollback_state["pending_alias_reconfigure"] = "alias" in touched
+            rollback_state["pending_filter_apply"] = "rule" in touched
+        try:
+            self.state_store.save(rollback_state)
+        except Exception as state_error:
+            errors.append(f"save recovery state: {state_error}")
+        return errors
 
     def stop(self):
         state = self.state_store.load()
@@ -443,6 +642,7 @@ class OPNsenseBackend:
         return status
 
     def status(self, policies):
+        policies = self._coerce_policies(policies)
         status = self._status_base(policies)
         state = self.state_store.load()
         if state is None:
@@ -452,6 +652,8 @@ class OPNsenseBackend:
             })
             return status
         owner_id = state["owner_id"]
+        expected_aliases = desired_aliases(owner_id, policies)
+        expected_rules = desired_rules(owner_id, self.options, policies)
         present_aliases = 0
         present_rules = 0
         errors = []
@@ -479,8 +681,14 @@ class OPNsenseBackend:
                 present_rules += 1
             except OwnershipError as error:
                 errors.append(str(error))
-        aliases_ok = present_aliases == 2 and len(state["aliases"]) == 2
-        rules_ok = present_rules == 2 and len(state["rules"]) == 2
+        aliases_ok = (
+            present_aliases == len(expected_aliases)
+            and set(state["aliases"]) == set(expected_aliases)
+        )
+        rules_ok = (
+            present_rules == len(expected_rules)
+            and set(state["rules"]) == set(expected_rules)
+        )
         status.update({
             "active": aliases_ok and rules_ok and not errors,
             "filter_table": aliases_ok and rules_ok,
