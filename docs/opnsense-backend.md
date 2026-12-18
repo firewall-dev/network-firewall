@@ -1,4 +1,4 @@
-# OPNsense backend design
+﻿# OPNsense backend design
 
 ## Current gateway responsibilities
 
@@ -98,6 +98,34 @@ validated before constructing the implementation.
 DHCP reservations remain a Linux/nftables concern initially; the shared
 interface can pass normalized devices for backends that need them.
 
+## Capability model and control plane
+
+Each gateway backend declares the capabilities it implements:
+
+- Linux/nftables (`NftablesBackend`): `enforce_ip_rules`, `dhcp_reservations`,
+  `traffic_counters`, `routing_nat`
+- OPNsense (`OPNsenseBackend`): `enforce_ip_rules`
+
+LAN-scoped capabilities (`routing_nat`, `dhcp_reservations`) carry a LAN
+qualifier such as `routing_nat:192.168.50.0/24`. Non-scoped capabilities
+(`enforce_ip_rules`, `traffic_counters`) have a single owner.
+
+An optional `control_plane` section in `gateway.json` points each agent at the
+dashboard's control plane API (the `server.py` API). The agent registers its
+`id`, `backend_type`, and `capabilities` on start (`POST /api/agents/register`)
+and pushes its collected status after every `apply`/`sync`
+(`POST /api/agents/<id>/status`). The control plane resolves, for each
+capability, which single agent owns it
+(`GET /api/agents/ownership`). If two agents claim the same LAN-scoped
+capability, it is marked as a conflict and the dashboard shows a warning
+banner.
+
+The `control_plane` section supports `url` plus `token`, `token_env`, or
+`token_file`, mirroring OPNsense credential handling; without it, the agent
+keeps working unchanged and writes its local status file as today. The bearer
+token is sent only in the `Authorization` header and never appears in logs or
+status output. Agent ids persist in `/var/lib/kira/agent-id`.
+
 ## Open questions
 
 1. **Policy API contract:** what endpoint/payload will the Spring Boot API
@@ -106,10 +134,11 @@ interface can pass normalized devices for backends that need them.
 2. **OPNsense default policy:** how should KIRA block/allow rules coexist with
    existing OPNsense allow-LAN rules and rule ordering/sequence, and which rule
    takes precedence when allow and block networks overlap?
-3. **Status semantics:** should OPNsense status report `wan_interface`,
-   `lan_interface`, forwarding/NAT booleans, live packet counters, and
-   per-device traffic, or use a reduced/backend-specific schema that the
-   dashboard understands?
+3. **Status semantics:** resolved by the capabilities approach — OPNsense
+   status reports a reduced, backend-specific schema (ackend, vailable,
+   ctive, interface, source_network, rule counts, tracked objects) that
+   the dashboard understands and the control plane uses for ownership; live
+   forwarding/NAT booleans and per-device counters remain Linux/nftables-only.
 4. **Ownership and recovery:** where should OPNsense object UUID state live
    (e.g. `/var/lib/kira/...`), should an ownership marker be embedded in
    descriptions, and what is the recovery procedure if the state file is lost

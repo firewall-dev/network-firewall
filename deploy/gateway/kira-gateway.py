@@ -12,8 +12,11 @@ import stat
 import subprocess
 import sys
 import time
+import uuid
 from datetime import datetime
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 GATEWAY_DIR = Path(__file__).resolve().parent
 if str(GATEWAY_DIR) not in sys.path:
@@ -44,6 +47,7 @@ from opnsense import (
 from policy import (
     active_policies_from_snapshot,
     build_policy_source,
+    resolve_secret,
     validate_api_url,
     validate_policy_source_spec,
 )
@@ -55,6 +59,8 @@ SESSION_FILE = Path("/run/kira/gateway-session-id")
 OPNSENSE_STATE_FILE = Path("/var/lib/kira/opnsense-state.json")
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
 OPNSENSE_INTERFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+AGENT_ID_FILE = Path("/var/lib/kira/agent-id")
+CONTROL_PLANE_TIMEOUT = 10
 
 
 def load_config(path):
@@ -85,7 +91,124 @@ def load_config(path):
         raise ValueError("status_path must be an absolute path")
     config["backend"] = backend
     config["status_path"] = Path(status_value)
+    config["control_plane"] = _load_control_plane(data)
     return config
+
+
+def _load_control_plane(data):
+    """Parse the optional control_plane section.
+
+    ``url`` is the control-plane API base URL. ``token`` may be given inline, as
+    an environment-variable name (``token_env``), or as a file path
+    (``token_file``), mirroring the existing credential handling.  Credentials
+    are resolved at load time and never written to logs or status output.
+    """
+    section = data.get("control_plane")
+    if section is None:
+        return None
+    if not isinstance(section, dict):
+        raise ValueError("control_plane must be a JSON object")
+    result = {}
+    url = section.get("url")
+    if url is not None:
+        result["url"] = validate_api_url(url, "control_plane.url")
+    if any(key in section for key in ("token", "token_env", "token_file")):
+        result["token"] = resolve_secret(section, "token", env_default="KIRA_CONTROL_PLANE_TOKEN")
+    return result
+
+
+CONTROL_PLANE_LOGGER = logging.getLogger("kira.gateway.control_plane")
+
+
+def load_or_create_agent_id(path=AGENT_ID_FILE):
+    """Return a stable agent id, creating and persisting one on first use."""
+    try:
+        stored = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        stored = ""
+    except OSError:
+        stored = ""
+    if stored:
+        return stored
+    agent_id = str(uuid.uuid4())
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(agent_id + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return agent_id
+
+
+def _control_plane_request(control_plane, url, payload):
+    """POST a JSON payload to the control plane, logging warnings on failure.
+
+    The bearer token is added to the request header only; it is never included
+    in log messages or returned data.
+    """
+    headers = {"Content-Type": "application/json"}
+    token = control_plane.get("token")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = json.dumps(payload).encode()
+    request = Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urlopen(request, timeout=CONTROL_PLANE_TIMEOUT) as response:
+            response.read()
+    except (HTTPError, URLError, TimeoutError, OSError) as error:
+        CONTROL_PLANE_LOGGER.warning("Control plane request failed: %s", error)
+
+
+def control_plane_register(config, agent_id, backend_type, capabilities):
+    """Register this agent with the control plane, if configured."""
+    control_plane = config.get("control_plane")
+    if not control_plane or not control_plane.get("url"):
+        return
+    url = control_plane["url"].rstrip("/") + "/api/agents/register"
+    payload = {
+        "id": agent_id,
+        "backend_type": backend_type,
+        "capabilities": sorted({str(capability) for capability in capabilities}),
+    }
+    _control_plane_request(control_plane, url, payload)
+
+
+def control_plane_push_status(config, agent_id, status_payload):
+    """Push a status payload to the control plane, if configured."""
+    control_plane = config.get("control_plane")
+    if not control_plane or not control_plane.get("url"):
+        return
+    url = control_plane["url"].rstrip("/") + f"/api/agents/{agent_id}/status"
+    _control_plane_request(control_plane, url, status_payload)
+
+
+def push_status_to_control_plane(config, agent_id):
+    """Collect the current gateway status and push it to the control plane.
+
+    Collection and delivery failures are logged as warnings and do not interrupt
+    enforcement.  The local status file is still written by the caller.
+    """
+    control_plane = config.get("control_plane")
+    if not control_plane or not control_plane.get("url"):
+        return
+    try:
+        if config.get("backend") == "opnsense":
+            status = opnsense_status(config)
+        else:
+            status = gateway_status(config)
+    except Exception as error:
+        CONTROL_PLANE_LOGGER.warning("Control plane status collection failed: %s", error)
+        return
+    control_plane_push_status(config, agent_id, status)
+
+
+def _control_plane_enforce(config, agent_id, backend_name, capabilities, fn):
+    """Register with the control plane on start, run enforcement, then push status."""
+    if agent_id is not None:
+        control_plane_register(config, agent_id, backend_name, capabilities)
+    result = fn()
+    if agent_id is not None:
+        push_status_to_control_plane(config, agent_id)
+    return result
 
 
 def _load_opnsense_config(data):
@@ -593,6 +716,16 @@ def main():
         config = load_config(options.config)
         if options.dry_run and options.action != "apply":
             raise ValueError("--dry-run is only supported with the apply action")
+        control_plane = config.get("control_plane")
+        agent_id = None
+        backend_name = config.get("backend", "nftables")
+        capabilities = None
+        if control_plane and control_plane.get("url"):
+            agent_id = load_or_create_agent_id()
+            if backend_name == "opnsense":
+                capabilities = [str(capability) for capability in OPNsenseBackend.capabilities()]
+            else:
+                capabilities = [str(capability) for capability in NftablesBackend.capabilities()]
         if config.get("backend") == "opnsense":
             if options.action == "plan":
                 now = datetime.now()
@@ -603,7 +736,9 @@ def main():
                 print(json.dumps(opnsense_status(config), indent=2))
                 return 0
             if options.action == "sync":
-                policies, _ = opnsense_apply(config, "sync")
+                policies, _ = _control_plane_enforce(
+                    config, agent_id, backend_name, capabilities,
+                    lambda: opnsense_apply(config, "sync"))
                 print(f"Synced {len(policies['allow'])} active allow and {len(policies['block'])} active block IP networks to OPNsense.")
                 return 0
             if options.action == "stop":
@@ -615,7 +750,9 @@ def main():
                 snapshot, _ = policy_snapshot(config, now)
                 print(build_opnsense_backend(config).plan(snapshot.rules, now))
                 return 0
-            opnsense_apply(config, "apply")
+            _control_plane_enforce(
+                config, agent_id, backend_name, capabilities,
+                lambda: opnsense_apply(config, "apply"))
             print("KIRA OPNsense backend applied: managed aliases and firewall rules are active.")
             return 0
         if options.action == "plan":
@@ -630,14 +767,18 @@ def main():
             print(json.dumps(gateway_status(config), indent=2))
             return 0
         if options.action == "sync":
-            policies = sync_policy(config)
+            policies = _control_plane_enforce(
+                config, agent_id, backend_name, capabilities,
+                lambda: sync_policy(config))
             print(f"Synced {len(policies['allow'])} active allow and {len(policies['block'])} active block IP networks.")
             return 0
         if options.action == "stop":
             stop_gateway(config)
             print("KIRA gateway firewall and IPv4 forwarding stopped.")
             return 0
-        apply_config(config)
+        _control_plane_enforce(
+            config, agent_id, backend_name, capabilities,
+            lambda: apply_config(config))
         print("KIRA gateway applied: LAN address, DHCP, IPv4 forwarding, firewall, and NAT are active.")
         return 0
     except (OSError, ValueError, json.JSONDecodeError, subprocess.CalledProcessError, RuntimeError) as error:

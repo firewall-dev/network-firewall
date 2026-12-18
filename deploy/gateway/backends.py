@@ -6,6 +6,7 @@ the policy API themselves.
 """
 from abc import ABC, abstractmethod
 from datetime import datetime
+from enum import Enum
 import ipaddress
 import json
 import logging
@@ -34,6 +35,24 @@ MAX_LEASES = 1000
 LOGGER = logging.getLogger("kira.gateway.nftables")
 
 
+class Capability(str, Enum):
+    """Capabilities a gateway backend can provide.
+
+    The snake_case names from the interface are exposed as aliases as well.
+    """
+
+    ENFORCE_IP_RULES = "enforce_ip_rules"
+    DHCP_RESERVATIONS = "dhcp_reservations"
+    TRAFFIC_COUNTERS = "traffic_counters"
+    ROUTING_NAT = "routing_nat"
+
+
+Capability.enforce_ip_rules = Capability.ENFORCE_IP_RULES
+Capability.dhcp_reservations = Capability.DHCP_RESERVATIONS
+Capability.traffic_counters = Capability.TRAFFIC_COUNTERS
+Capability.routing_nat = Capability.ROUTING_NAT
+
+
 class Backend(ABC):
     """Small enforcement surface shared by gateway backends.
 
@@ -41,6 +60,11 @@ class Backend(ABC):
     tuples, or ``PolicyRule`` objects).  ``now`` is the timestamp used to
     evaluate their schedules.
     """
+
+    @classmethod
+    @abstractmethod
+    def capabilities(cls):
+        """Return the set of capabilities this backend implements."""
 
     @abstractmethod
     def apply_policy(self, rules, now):
@@ -265,6 +289,15 @@ class NftablesBackend(Backend):
         configured_lease = lease_file if lease_file is not None else config.get("lease_file", LEASE_FILE)
         self.lease_file = Path(configured_lease)
 
+    @classmethod
+    def capabilities(cls):
+        return {
+            Capability.ENFORCE_IP_RULES,
+            Capability.DHCP_RESERVATIONS,
+            Capability.TRAFFIC_COUNTERS,
+            Capability.ROUTING_NAT,
+        }
+
     def _status_payload(self, rules, now, devices):
         config = self.config
         if sys.platform != "linux":
@@ -460,3 +493,11 @@ class NftablesBackend(Backend):
                     "expires_at": "Static" if expires in (0, 0x7FFFFFFF) else datetime.fromtimestamp(expires).astimezone().isoformat(timespec="minutes"),
                 })
         return leases
+
+
+def __getattr__(name):
+    """Lazily expose the OPNsense backend without importing it at load time."""
+    if name == "OPNsenseBackend":
+        from opnsense import OPNsenseBackend as backend_class
+        return backend_class
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

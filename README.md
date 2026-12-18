@@ -103,6 +103,65 @@ For a systemd install on the agent host, `deploy/gateway/kira-opnsense.service`,
 
 For the Ooredoo topology, connect a LAN port on the router to KIRA's WAN interface. Connect KIRA's LAN interface to a switch or a separate access point configured as a bridge with its own DHCP server disabled. Clients on that downstream network receive KIRA as their gateway. Devices connected directly to the Ooredoo Wi-Fi bypass KIRA; they would need to move to the downstream access point, which requires access to the router or another Wi-Fi access point. This gateway is IPv4 only and does not assume WireGuard support.
 
+## Agent control plane
+
+Each gateway agent can register with the KIRA control plane (the `server.py` API) so the dashboard can track which agent owns which capability. The control plane is optional: the agent keeps working with no control plane configured, writes its local status file as before, and only logs a warning if the control plane is unreachable.
+
+### Control plane API (all protected by `KIRA_AGENT_TOKEN`)
+
+- `POST /api/agents/register` — an agent sends `id`, `backend_type`, and `capabilities`. The id persists in `/var/lib/kira/agent-id` on the agent host.
+- `POST /api/agents/<id>/status` — heartbeat plus a status payload; refreshes `last_seen`.
+- `GET /api/agents` — lists agents with id, backend, capabilities, and last-seen time.
+- `GET /api/agents/ownership` — resolves, for each capability, which single agent owns it.
+
+Set `KIRA_AGENT_TOKEN` on the server and send `Authorization: Bearer <token>` on each request.
+
+### Capability model and conflicts
+
+Each backend declares its capabilities:
+
+- Linux/nftables: `enforce_ip_rules`, `dhcp_reservations`, `traffic_counters`, `routing_nat`
+- OPNsense: `enforce_ip_rules`
+
+LAN-scoped capabilities (`routing_nat`, `dhcp_reservations`) include a LAN qualifier such as `routing_nat:192.168.50.0/24`. If two agents claim the same LAN-scoped capability, the control plane marks it as a conflict and the dashboard shows a warning banner. Non-scoped capabilities (`enforce_ip_rules`, `traffic_counters`) have a single owner.
+
+### Agent config: `control_plane`
+
+Add an optional `control_plane` section to `gateway.json`:
+
+```json
+{
+  "backend": "nftables",
+  "wan_interface": "enp1s0",
+  "lan_interface": "enp2s0",
+  "lan_cidr": "192.168.50.0/24",
+  "lan_address": "192.168.50.1",
+  "dhcp_start": "192.168.50.100",
+  "dhcp_end": "192.168.50.200",
+  "dns_servers": ["1.1.1.1", "9.9.9.9"],
+  "database_path": "/opt/kira/kira.sqlite3",
+  "control_plane": {
+    "url": "http://127.0.0.1:8765",
+    "token_env": "KIRA_CONTROL_PLANE_TOKEN"
+  }
+}
+```
+
+`url` is the control-plane base URL. `token` supports inline `token`, `token_env` (environment variable), or `token_file` (absolute path), mirroring the existing OPNsense credential handling. If omitted, `KIRA_CONTROL_PLANE_TOKEN` is read from the environment. Credentials stay on the agent host and are never written to logs or status output.
+
+On start the agent registers its id, backend, and capabilities; after each `apply`/`sync` it pushes its collected status to `/api/agents/<id>/status`. The local status file (`/run/kira/gateway-status.json` by default) is still written regardless.
+
+### Topology example: OPNsense agent plus Linux agent
+
+Run a dedicated Linux gateway for routing/NAT/DHCP and a separate OPNsense agent for IPv4 firewall rules:
+
+| Agent | Host | Capabilities | Control plane role |
+|-------|------|--------------|-------------------|
+| `linux-gw` | Linux gateway host (WAN+LAN) | `enforce_ip_rules:192.168.50.0/24`, `dhcp_reservations:192.168.50.0/24`, `routing_nat:192.168.50.0/24`, `traffic_counters` | Owns NAT and DHCP on the LAN |
+| `opnsense-gw` | OPNsense host | `enforce_ip_rules` | Owns IP allow/block firewall rules only |
+
+Both agents register with the same control plane URL. Since `routing_nat` and `dhcp_reservations` are LAN-scoped and only `linux-gw` claims them for `192.168.50.0/24`, there is no conflict. If a second agent were added with `routing_nat:192.168.50.0/24`, the dashboard would flag a conflict until one agent relinquishes it.
+
 ## AdGuard Home connection
 
 Set these variables in the environment used to start the Python server:

@@ -1,5 +1,7 @@
+import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -321,6 +323,126 @@ class DeviceApiTests(unittest.TestCase):
         self.assertEqual(activity["summary"]["num_dns_queries"], 8)
         self.assertTrue(activity["requests"][0]["blocked"])
         self.assertEqual(paths, ["/control/stats", "/control/querylog?limit=100", "/control/querylog/config"])
+
+
+class AgentApiTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.original_db = server.DB
+        server.DB = Path(self.tempdir.name) / "kira.sqlite3"
+        self.original_token = os.environ.get("KIRA_AGENT_TOKEN")
+        os.environ["KIRA_AGENT_TOKEN"] = "test-agent-token"
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.thread = Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.httpd.server_port}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+        server.DB = self.original_db
+        if self.original_token is None:
+            os.environ.pop("KIRA_AGENT_TOKEN", None)
+        else:
+            os.environ["KIRA_AGENT_TOKEN"] = self.original_token
+        self.tempdir.cleanup()
+
+    def request(self, path, method="GET", payload=None, token="test-agent-token"):
+        data = json.dumps(payload).encode() if payload is not None else None
+        headers = {"Content-Type": "application/json"} if data else {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        request = Request(self.base + path, data=data, method=method, headers=headers)
+        try:
+            with urlopen(request) as response:
+                return response.status, json.loads(response.read())
+        except HTTPError as error:
+            with error:
+                return error.code, json.loads(error.read())
+
+    def test_agent_register_and_list(self):
+        status, created = self.request("/api/agents/register", "POST", {
+            "id": "nat-gw-1",
+            "backend_type": "opnsense",
+            "capabilities": ["routing_nat:192.168.1.0/24", "dhcp_reservations:192.168.1.0/24", "dns_forwarding"],
+        })
+        self.assertEqual(status, 201)
+        self.assertEqual(created["id"], "nat-gw-1")
+        self.assertEqual(created["backend_type"], "opnsense")
+        self.assertEqual(created["capabilities"], ["routing_nat:192.168.1.0/24", "dhcp_reservations:192.168.1.0/24", "dns_forwarding"])
+        status, listed = self.request("/api/agents")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(listed["agents"]), 1)
+        agent = listed["agents"][0]
+        self.assertEqual(agent["id"], "nat-gw-1")
+        self.assertEqual(agent["backend_type"], "opnsense")
+        self.assertEqual(agent["capabilities"], ["routing_nat:192.168.1.0/24", "dhcp_reservations:192.168.1.0/24", "dns_forwarding"])
+        self.assertIsInstance(agent["last_seen"], str)
+        self.assertEqual(agent["status"], {})
+
+    def test_agent_register_rejects_invalid_payload(self):
+        for payload in (
+            {"id": "bad id!", "backend_type": "x"},
+            {"id": "gw", "backend_type": "", "capabilities": ["", "dup", "dup"]},
+            {"id": "a" * 129, "backend_type": "x", "capabilities": []},
+            {"id": "gw", "backend_type": "x", "capabilities": ["cap"] * 51},
+            "not an object",
+        ):
+            with self.subTest(payload=payload):
+                status, _ = self.request("/api/agents/register", "POST", payload)
+                self.assertEqual(status, 400)
+
+    def test_agent_status_heartbeat_updates_last_seen_and_payload(self):
+        self.request("/api/agents/register", "POST", {"id": "gw-1", "backend_type": "linux", "capabilities": ["dhcp_reservations:10.0.0.0/8"]})
+        first = self.request("/api/agents")[1]["agents"][0]["last_seen"]
+        time.sleep(1.1)
+        status, updated = self.request("/api/agents/gw-1/status", "POST", {"cpu": 12, "uptime": 100})
+        self.assertEqual(status, 200)
+        self.assertEqual(updated, {"ok": True})
+        status, listed = self.request("/api/agents")
+        agent = listed["agents"][0]
+        self.assertEqual(agent["status"], {"cpu": 12, "uptime": 100})
+        self.assertNotEqual(agent["last_seen"], first)
+
+    def test_agent_status_unknown_agent_returns_404(self):
+        status, _ = self.request("/api/agents/nope/status", "POST", {"up": True})
+        self.assertEqual(status, 404)
+        status, _ = self.request("/api/agents/nope/status", "POST", "not an object")
+        self.assertEqual(status, 400)
+
+    def test_agent_endpoints_require_bearer_token(self):
+        status, _ = self.request("/api/agents/register", "POST", {"id": "gw-1", "backend_type": "x", "capabilities": []}, token=None)
+        self.assertEqual(status, 401)
+        status, _ = self.request("/api/agents/register", "POST", {"id": "gw-1", "backend_type": "x", "capabilities": []}, token="wrong")
+        self.assertEqual(status, 401)
+        status, created = self.request("/api/agents/register", "POST", {"id": "gw-1", "backend_type": "x", "capabilities": []})
+        self.assertEqual(status, 201)
+        status, _ = self.request("/api/agents", token=None)
+        self.assertEqual(status, 401)
+        status, listed = self.request("/api/agents")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(listed["agents"]), 1)
+
+    def test_capability_owners_detects_lan_conflicts(self):
+        self.request("/api/agents/register", "POST", {"id": "gw-a", "backend_type": "opnsense", "capabilities": ["routing_nat:192.168.1.0/24", "dns_forwarding"]})
+        self.request("/api/agents/register", "POST", {"id": "gw-b", "backend_type": "linux", "capabilities": ["routing_nat:192.168.1.0/24", "dhcp_reservations:192.168.1.0/24"]})
+        self.request("/api/agents/register", "POST", {"id": "gw-c", "backend_type": "linux", "capabilities": ["dhcp_reservations:10.0.0.0/8"]})
+        owners = server.resolve_capability_owners()
+        nat = owners["routing_nat:192.168.1.0/24"]
+        self.assertTrue(nat["conflict"])
+        self.assertEqual(set(nat["agents"]), {"gw-a", "gw-b"})
+        self.assertIsNone(nat["owner"])
+        dhcp = owners["dhcp_reservations:192.168.1.0/24"]
+        self.assertFalse(dhcp["conflict"])
+        self.assertEqual(dhcp["owner"], "gw-b")
+        self.assertEqual(dhcp["agents"], ["gw-b"])
+        dns = owners["dns_forwarding"]
+        self.assertFalse(dns["conflict"])
+        self.assertEqual(dns["owner"], "gw-a")
+        other = owners["dhcp_reservations:10.0.0.0/8"]
+        self.assertFalse(other["conflict"])
+        self.assertEqual(other["owner"], "gw-c")
 
 
 if __name__ == "__main__":

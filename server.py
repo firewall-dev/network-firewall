@@ -27,6 +27,9 @@ DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 AGH_BEGIN = "# KIRA managed rules BEGIN"
 AGH_END = "# KIRA managed rules END"
 ADGUARD_SYNC_LOCK = threading.Lock()
+AGENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+AGENT_CAPABILITY_LIMIT = 50
+AGENT_LAN_SCOPED_CAPABILITIES = ("routing_nat", "dhcp_reservations")
 
 def gateway_runtime_status():
     unavailable = {"available": False, "active": False, "stale": False}
@@ -345,6 +348,15 @@ def connect():
         db.execute("ALTER TABLE devices ADD COLUMN adguard_client_name TEXT NOT NULL DEFAULT ''")
     db.execute("INSERT OR IGNORE INTO profiles(name) VALUES('Home')")
     db.execute("INSERT OR IGNORE INTO profiles(name) SELECT DISTINCT profile FROM devices")
+    db.execute("""CREATE TABLE IF NOT EXISTS agents (
+        id TEXT PRIMARY KEY,
+        backend_type TEXT NOT NULL,
+        capabilities TEXT NOT NULL DEFAULT '[]',
+        last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        status_payload TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
     cols = {r[1] for r in db.execute("PRAGMA table_info(rules)")}
     if cols and "rule_type" not in cols:
         # Preserve rules created by the v0.1 dashboard during the schema upgrade.
@@ -535,6 +547,79 @@ def reconcile_adguard_clients(devices, profiles, existing):
             actions.append(("add", device["id"], None, payload))
     return actions, conflicts
 
+def normalize_capabilities(value):
+    if not isinstance(value, list) or len(value) > AGENT_CAPABILITY_LIMIT:
+        raise ValueError(f"Capabilities must be a list with no more than {AGENT_CAPABILITY_LIMIT} entries")
+    cleaned = []
+    for capability in value:
+        if not isinstance(capability, str):
+            raise ValueError("Each capability must be a string")
+        capability = capability.strip()
+        if not capability:
+            raise ValueError("Capabilities must be non-empty strings")
+        if capability in cleaned:
+            raise ValueError("Duplicate capability")
+        cleaned.append(capability)
+    return cleaned
+
+
+def normalize_agent_register(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("Agent registration must be a JSON object")
+    agent_id = str(payload.get("id", "")).strip()
+    if not agent_id or len(agent_id) > 128 or not AGENT_ID_RE.fullmatch(agent_id):
+        raise ValueError("Agent id is required and must be 128 characters or fewer (letters, digits, ., _, -)")
+    backend_type = str(payload.get("backend_type", "")).strip()
+    if not backend_type or len(backend_type) > 60:
+        raise ValueError("Backend type is required and must be 60 characters or fewer")
+    capabilities = normalize_capabilities(payload.get("capabilities", []))
+    return agent_id, backend_type, capabilities
+
+
+def parse_capability(capability):
+    name, _, lan = str(capability).partition(":")
+    return name, lan.strip()
+
+
+def require_agent_auth(handler):
+    token = os.environ.get("KIRA_AGENT_TOKEN", "").strip()
+    if not token:
+        return None
+    auth = handler.headers.get("Authorization", "")
+    parts = auth.split(" ", 1)
+    if len(parts) != 2 or parts[0].casefold() != "bearer":
+        return {"error": "Unauthorized"}, 401
+    if parts[1] != token:
+        return {"error": "Unauthorized"}, 401
+    return None
+
+
+def resolve_capability_owners():
+    with database() as db:
+        rows = [dict(row) for row in db.execute("SELECT id, capabilities FROM agents ORDER BY id")]
+    claims = {}
+    for row in rows:
+        try:
+            capabilities = json.loads(row["capabilities"] or "[]")
+        except (ValueError, TypeError):
+            capabilities = []
+        if not isinstance(capabilities, list):
+            continue
+        for capability in capabilities:
+            name, lan = parse_capability(capability)
+            claims.setdefault((name, lan), []).append(row["id"])
+    result = {}
+    for (name, lan), agent_ids in claims.items():
+        capability = f"{name}:{lan}" if lan else name
+        conflict = name in AGENT_LAN_SCOPED_CAPABILITIES and lan is not None and len(agent_ids) > 1
+        result[capability] = {
+            "owner": agent_ids[0] if len(agent_ids) == 1 else None,
+            "agents": agent_ids,
+            "conflict": conflict,
+        }
+    return result
+
+
 def public_rule(row):
     data = dict(row)
     data["schedule_enabled"] = bool(data["schedule_enabled"])
@@ -636,6 +721,27 @@ class Handler(BaseHTTPRequestHandler):
             with database() as db:
                 rows = [public_rule(r) for r in db.execute("SELECT * FROM rules ORDER BY rule_type,target")]
             return self.send_json({"rules": rows, "gateway": gateway_runtime_status()})
+        if path == "/api/agents":
+            auth_error = require_agent_auth(self)
+            if auth_error:
+                return self.send_json(*auth_error)
+            with database() as db:
+                rows = [dict(row) for row in db.execute("SELECT id, backend_type, capabilities, last_seen, status_payload FROM agents ORDER BY last_seen DESC")]
+            agents = []
+            for row in rows:
+                agents.append({
+                    "id": row["id"],
+                    "backend_type": row["backend_type"],
+                    "capabilities": json.loads(row["capabilities"] or "[]"),
+                    "last_seen": row["last_seen"],
+                    "status": json.loads(row["status_payload"] or "{}"),
+                })
+            return self.send_json({"agents": agents})
+        if path == "/api/agents/ownership":
+            auth_error = require_agent_auth(self)
+            if auth_error:
+                return self.send_json(*auth_error)
+            return self.send_json({"ownership": resolve_capability_owners()})
         if path == "/api/health":
             return self.send_json({"status": "ok", "gateway": gateway_runtime_status()})
         if path == "/exports/adguard-filter.txt":
@@ -775,6 +881,40 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"restored": len(clean), "devices_restored": len(clean_devices), "profiles_restored": len(clean_profiles)})
             except (ValueError, TypeError, AttributeError, sqlite3.IntegrityError) as e:
                 return self.send_json({"error": str(e)}, 400)
+        status_match = re.fullmatch(r"/api/agents/([A-Za-z0-9._-]+)/status", path)
+        if status_match:
+            auth_error = require_agent_auth(self)
+            if auth_error:
+                return self.send_json(*auth_error)
+            agent_id = status_match.group(1)
+            try:
+                payload = self.body()
+                if not isinstance(payload, dict):
+                    raise ValueError("Status payload must be a JSON object")
+                status_payload = json.dumps(payload)
+            except (ValueError, TypeError) as error:
+                return self.send_json({"error": str(error)}, 400)
+            with database() as db:
+                cur = db.execute("UPDATE agents SET status_payload=?, last_seen=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=?", (status_payload, agent_id))
+            if not cur.rowcount:
+                return self.send_json({"error": "Agent not found"}, 404)
+            return self.send_json({"ok": True})
+        if path == "/api/agents/register":
+            auth_error = require_agent_auth(self)
+            if auth_error:
+                return self.send_json(*auth_error)
+            try:
+                agent_id, backend_type, capabilities = normalize_agent_register(self.body())
+            except (ValueError, TypeError) as error:
+                return self.send_json({"error": str(error)}, 400)
+            with database() as db:
+                existing = db.execute("SELECT 1 FROM agents WHERE id=?", (agent_id,)).fetchone()
+                if existing:
+                    db.execute("UPDATE agents SET backend_type=?, capabilities=?, last_seen=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP WHERE id=?", (backend_type, json.dumps(capabilities), agent_id))
+                else:
+                    db.execute("""INSERT INTO agents(id, backend_type, capabilities, last_seen, status_payload, created_at, updated_at)
+                        VALUES(?,?,?,CURRENT_TIMESTAMP,'{}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""", (agent_id, backend_type, json.dumps(capabilities)))
+            return self.send_json({"id": agent_id, "backend_type": backend_type, "capabilities": capabilities}, 201)
         return self.send_json({"error": "Not found"}, 404)
 
     def do_PUT(self):

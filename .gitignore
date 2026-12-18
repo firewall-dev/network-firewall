@@ -8,3 +8,4 @@ kira.sqlite3-journal
 .env
 .env.*
 !.env.example
+.kilo/
