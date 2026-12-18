@@ -817,6 +817,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"configured": adguard_config() is not None, "automatic_sync": os.environ.get("KIRA_ADGUARD_AUTO_SYNC", "").strip().lower() in ("1", "true", "yes")})
         if path == "/api/gateway/status":
             return self.send_json(gateway_runtime_status())
+        if path == "/api/gateway/policy":
+            auth_error = require_agent_auth(self)
+            if auth_error:
+                return self.send_json(*auth_error)
+            with database() as db:
+                rules = [
+                    public_rule(r)
+                    for r in db.execute(
+                        "SELECT id, rule_type, target, action, note, schedule_enabled, schedule_days, start_time, end_time, created_at "
+                        "FROM rules ORDER BY rule_type, target"
+                    )
+                ]
+                devices = [
+                    dict(r)
+                    for r in db.execute(
+                        "SELECT id, name, address, mac, profile, device_type FROM devices ORDER BY id"
+                    )
+                ]
+            return self.send_json({"rules": rules, "devices": devices})
         if path == "/api/gateway/clients":
             try:
                 return self.send_json(gateway_dhcp_clients())

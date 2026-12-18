@@ -574,6 +574,107 @@ class AgentApiTests(unittest.TestCase):
             self.assertEqual(assign_fresh["owned"], ["routing_nat"])
             self.assertIsNone(owners["dhcp_reservations"]["owner"])
 
+    def test_gateway_policy_requires_bearer_auth(self):
+        status, _ = self.request("/api/gateway/policy", token=None)
+        self.assertEqual(status, 401)
+        status, _ = self.request("/api/gateway/policy", token="wrong")
+        self.assertEqual(status, 401)
+        status, body = self.request("/api/gateway/policy")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"rules": [], "devices": []})
+
+    def test_gateway_policy_returns_spec_shape_and_validates_opnsense_config(self):
+        import importlib.util
+
+        self.request("/api/rules", "POST", {
+            "rule_type": "ip",
+            "target": "203.0.113.0/24",
+            "action": "block",
+            "note": "Overnight lab block",
+            "schedule_enabled": True,
+            "schedule_days": ["fri", "mon"],
+            "start_time": "22:00",
+            "end_time": "06:00",
+        })
+        self.request("/api/rules", "POST", {
+            "rule_type": "domain",
+            "target": "example.com",
+            "action": "allow",
+        })
+        self.request("/api/devices", "POST", {
+            "name": "Living room TV",
+            "address": "192.168.50.120",
+            "mac": "AA-BB-CC-DD-EE-01",
+            "device_type": "tv",
+            "profile": "Home",
+        })
+
+        req = Request(
+            self.base + "/api/gateway/policy",
+            headers={"Authorization": "Bearer test-agent-token"},
+        )
+        with urlopen(req) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+            payload = json.loads(response.read())
+
+        self.assertEqual(set(payload.keys()), {"rules", "devices"})
+        self.assertEqual(len(payload["rules"]), 2)
+        ip_rule = next(r for r in payload["rules"] if r["rule_type"] == "ip")
+        for field in ("rule_type", "target", "action", "schedule_enabled", "schedule_days", "start_time", "end_time"):
+            self.assertIn(field, ip_rule)
+        self.assertEqual(ip_rule["target"], "203.0.113.0/24")
+        self.assertEqual(ip_rule["action"], "block")
+        self.assertIs(ip_rule["schedule_enabled"], True)
+        self.assertEqual(ip_rule["schedule_days"], ["mon", "fri"])
+        self.assertEqual(ip_rule["start_time"], "22:00")
+        self.assertEqual(ip_rule["end_time"], "06:00")
+
+        domain_rule = next(r for r in payload["rules"] if r["rule_type"] == "domain")
+        self.assertIs(domain_rule["schedule_enabled"], False)
+        self.assertEqual(domain_rule["schedule_days"], [])
+        self.assertEqual(domain_rule["start_time"], "")
+        self.assertEqual(domain_rule["end_time"], "")
+
+        self.assertEqual(len(payload["devices"]), 1)
+        device = payload["devices"][0]
+        self.assertEqual(set(device.keys()), {"id", "name", "address", "mac", "profile", "device_type"})
+        self.assertEqual(device["mac"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(device["address"], "192.168.50.120")
+
+        # Validate an OPNsense-backend agent config pointing at GET /api/gateway/policy
+        gateway_path = Path(__file__).resolve().parent.parent / "deploy" / "gateway" / "kira-gateway.py"
+        spec = importlib.util.spec_from_file_location("kira_gateway_policy_test", gateway_path)
+        kira_gateway = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kira_gateway)
+
+        config_path = Path(self.tempdir.name) / "opnsense.json"
+        config_path.write_text(json.dumps({
+            "backend": "opnsense",
+            "opnsense": {
+                "base_url": "https://192.168.50.1",
+                "interface": "lan",
+                "source_network": "192.168.50.0/24",
+                "state_path": str(Path(self.tempdir.name) / "opnsense-state.json"),
+            },
+            "policy_source": {
+                "type": "http",
+                "url": f"{self.base}/api/gateway/policy",
+                "bearer_token_env": "KIRA_AGENT_TOKEN",
+            },
+        }), encoding="utf-8")
+
+        loaded = kira_gateway.load_config(config_path)
+        self.assertEqual(loaded["backend"], "opnsense")
+        self.assertEqual(loaded["policy_source"]["type"], "http")
+        self.assertEqual(loaded["policy_source"]["url"], f"{self.base}/api/gateway/policy")
+
+        snapshot, policies = kira_gateway.policy_snapshot(loaded, datetime(2026, 12, 14, 23, 0))
+        self.assertEqual(len(snapshot.rules), 2)
+        self.assertEqual(len(snapshot.devices), 1)
+        self.assertEqual([str(net) for net in policies["block"]], ["203.0.113.0/24"])
+        self.assertEqual(policies["allow"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
