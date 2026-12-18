@@ -17,6 +17,7 @@ import tempfile
 import time
 import uuid as uuid_module
 
+from backends import Backend, Capability
 from opnsense_client import OPNsenseClient, OPNsenseAPIError as OPNsenseError
 from policy import active_policies_from_rules
 
@@ -279,11 +280,15 @@ def _verify_owned_rule(rule, owner_id):
         raise OwnershipError("Refusing to modify an OPNsense firewall rule that was not created by this KIRA agent")
 
 
-class OPNsenseBackend:
+class OPNsenseBackend(Backend):
     def __init__(self, client, state_store, options):
         self.client = client
         self.state_store = state_store
         self.options = options
+
+    @classmethod
+    def capabilities(cls):
+        return {Capability.ENFORCE_IP_RULES}
 
     def _load_or_create_state(self):
         state = self.state_store.load()

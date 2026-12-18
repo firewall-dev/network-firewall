@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import URLError
 
 ROOT = Path(__file__).resolve().parent.parent
 GATEWAY_DIR = ROOT / "deploy" / "gateway"
@@ -19,12 +20,14 @@ if str(GATEWAY_DIR) not in sys.path:
 import backends
 from backends import (
     Backend,
+    Capability,
     NftablesBackend,
     render_device_sync,
     render_dhcp,
     render_policy_sync,
     render_rules,
 )
+from opnsense import OPNsenseBackend, StateStore
 
 spec = importlib.util.spec_from_file_location("kira_gateway", GATEWAY_DIR / "kira-gateway.py")
 kira_gateway = importlib.util.module_from_spec(spec)
@@ -215,12 +218,65 @@ class BackendInterfaceTests(unittest.TestCase):
     def test_backend_interface_and_nftables_methods(self):
         self.assertEqual(
             set(Backend.__abstractmethods__),
-            {"apply_policy", "get_status", "list_leases", "plan"},
+            {"apply_policy", "get_status", "list_leases", "plan", "capabilities"},
         )
         self.assertTrue(issubclass(NftablesBackend, Backend))
+        self.assertTrue(issubclass(OPNsenseBackend, Backend))
         backend = NftablesBackend(load_example_config())
-        for method in ("apply_policy", "get_status", "list_leases", "plan"):
+        for method in ("apply_policy", "get_status", "list_leases", "plan", "capabilities"):
             self.assertTrue(callable(getattr(backend, method)))
+
+
+class BackendCapabilityTests(unittest.TestCase):
+    def test_capability_enum_values(self):
+        self.assertEqual(
+            {capability.value for capability in Capability},
+            {"enforce_ip_rules", "dhcp_reservations", "traffic_counters", "routing_nat"},
+        )
+
+    def test_capability_enum_supports_snake_case_names(self):
+        self.assertIs(Capability.enforce_ip_rules, Capability.ENFORCE_IP_RULES)
+        self.assertIs(Capability.dhcp_reservations, Capability.DHCP_RESERVATIONS)
+        self.assertIs(Capability.traffic_counters, Capability.TRAFFIC_COUNTERS)
+        self.assertIs(Capability.routing_nat, Capability.ROUTING_NAT)
+
+    def test_backend_requires_capabilities(self):
+        class Incomplete(Backend):
+            def apply_policy(self, rules, now):
+                pass
+
+            def get_status(self, rules, now):
+                pass
+
+            def list_leases(self):
+                pass
+
+            def plan(self, rules, now):
+                pass
+
+        with self.assertRaises(TypeError):
+            Incomplete()
+
+    def test_nftables_backend_declares_all_capabilities(self):
+        backend = NftablesBackend(load_example_config())
+        self.assertEqual(
+            backend.capabilities(),
+            {
+                Capability.ENFORCE_IP_RULES,
+                Capability.DHCP_RESERVATIONS,
+                Capability.TRAFFIC_COUNTERS,
+                Capability.ROUTING_NAT,
+            },
+        )
+
+    def test_opnsense_backend_declares_only_ip_rule_enforcement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backend = OPNsenseBackend(
+                object(),
+                StateStore(Path(directory) / "state.json", "https://opnsense.local"),
+                {},
+            )
+            self.assertEqual(backend.capabilities(), {Capability.ENFORCE_IP_RULES})
 
 
 class NftablesGoldenOutputTests(unittest.TestCase):
@@ -337,7 +393,8 @@ class PolicyInputTests(unittest.TestCase):
                     return subprocess.CompletedProcess(args, 0, "", "")
                 raise AssertionError(f"unexpected command: {args}")
 
-            with patch.object(backends.shutil, "which", side_effect=lambda name: name), \
+            with patch.object(backends.sys, "platform", "linux"), \
+                    patch.object(backends.shutil, "which", side_effect=lambda name: name), \
                     patch.object(backends.subprocess, "run", side_effect=fake_run), \
                     patch.object(kira_gateway, "active_ip_policies", side_effect=AssertionError("sqlite read")):
                 active = backend.get_status(rules, datetime(2026, 1, 5, 8, 30), devices)
@@ -390,6 +447,7 @@ class PolicyInputTests(unittest.TestCase):
                 raise AssertionError(f"unexpected command: {args}")
 
             with patch.object(backends, "require_root_linux", lambda: None), \
+                    patch.object(backends.sys, "platform", "linux"), \
                     patch.object(backends.shutil, "which", side_effect=lambda name: name), \
                     patch.object(backends, "command", side_effect=fake_command), \
                     patch.object(backends.subprocess, "run", side_effect=fake_run), \
@@ -420,6 +478,185 @@ class PolicyInputTests(unittest.TestCase):
             }])
             backend.lease_file = root / "missing"
             self.assertEqual(backend.list_leases(), [])
+
+
+class FakeControlPlaneResponse:
+    def __init__(self, status=200, payload=b"{}"):
+        self.status = status
+        self._payload = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+
+    def read(self):
+        return self._payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class ControlPlaneTests(unittest.TestCase):
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tempdir.name)
+        self.calls = []
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    def write_config(self, data):
+        path = self.root / "gateway.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def base_config(self):
+        return {
+            "backend": "nftables",
+            "wan_interface": "enp1s0",
+            "lan_interface": "enp2s0",
+            "lan_cidr": "192.168.50.0/24",
+            "lan_address": "192.168.50.1",
+            "dhcp_start": "192.168.50.100",
+            "dhcp_end": "192.168.50.200",
+            "dns_servers": ["1.1.1.1", "9.9.9.9"],
+            "database_path": str(self.root / "kira.sqlite3"),
+        }
+
+    def opener(self, request, timeout=None):
+        self.calls.append({
+            "url": request.get_full_url(),
+            "method": request.get_method(),
+            "headers": dict(request.header_items()),
+            "body": json.loads(request.data) if request.data else None,
+        })
+        return FakeControlPlaneResponse(200, {"ok": True})
+
+    def test_control_plane_inline_url_and_token(self):
+        config = self.base_config()
+        config["control_plane"] = {"url": "http://127.0.0.1:8765", "token": "secret-token"}
+        loaded = kira_gateway.load_config(self.write_config(config))
+        self.assertEqual(loaded["control_plane"]["url"], "http://127.0.0.1:8765")
+        self.assertEqual(loaded["control_plane"]["token"], "secret-token")
+
+    def test_control_plane_token_from_env(self):
+        config = self.base_config()
+        config["control_plane"] = {"url": "http://127.0.0.1:8765", "token_env": "KIRA_CONTROL_PLANE_TOKEN"}
+        with patch.dict("os.environ", {"KIRA_CONTROL_PLANE_TOKEN": "env-token"}, clear=False):
+            loaded = kira_gateway.load_config(self.write_config(config))
+        self.assertEqual(loaded["control_plane"]["token"], "env-token")
+
+    def test_control_plane_token_from_file(self):
+        token_file = self.root / "token.txt"
+        token_file.write_text("file-token\n", encoding="utf-8")
+        config = self.base_config()
+        config["control_plane"] = {"url": "http://127.0.0.1:8765", "token_file": str(token_file)}
+        loaded = kira_gateway.load_config(self.write_config(config))
+        self.assertEqual(loaded["control_plane"]["token"], "file-token")
+
+    def test_control_plane_url_only_no_token(self):
+        config = self.base_config()
+        config["control_plane"] = {"url": "http://127.0.0.1:8765"}
+        loaded = kira_gateway.load_config(self.write_config(config))
+        self.assertEqual(loaded["control_plane"]["url"], "http://127.0.0.1:8765")
+        self.assertNotIn("token", loaded["control_plane"])
+
+    def test_control_plane_section_absent(self):
+        loaded = kira_gateway.load_config(self.write_config(self.base_config()))
+        self.assertIsNone(loaded["control_plane"])
+
+    def test_control_plane_invalid_remote_http_url(self):
+        config = self.base_config()
+        config["control_plane"] = {"url": "http://example.com/control"}
+        with self.assertRaises(ValueError):
+            kira_gateway.load_config(self.write_config(config))
+
+    def test_control_plane_token_and_token_env_rejected(self):
+        config = self.base_config()
+        config["control_plane"] = {"url": "http://127.0.0.1:8765", "token": "x", "token_env": "KIRA_CONTROL_PLANE_TOKEN"}
+        with self.assertRaises(ValueError):
+            kira_gateway.load_config(self.write_config(config))
+
+    def test_load_or_create_agent_id_is_stable(self):
+        path = self.root / "agent-id"
+        first = kira_gateway.load_or_create_agent_id(path)
+        second = kira_gateway.load_or_create_agent_id(path)
+        self.assertEqual(first, second)
+        self.assertTrue(path.is_file())
+        self.assertEqual(path.read_text(encoding="utf-8").strip(), first)
+
+    def test_control_plane_register_not_configured(self):
+        kira_gateway.control_plane_register({}, "agent-1", "nftables", ["routing_nat"])
+        self.assertEqual(self.calls, [])
+
+    def test_control_plane_register_posts_payload_and_auth(self):
+        config = {"control_plane": {"url": "http://127.0.0.1:8765", "token": "tok"}}
+        with patch.object(kira_gateway, "urlopen", side_effect=self.opener):
+            kira_gateway.control_plane_register(config, "agent-1", "nftables", ["routing_nat", "dhcp_reservations"])
+        self.assertEqual(len(self.calls), 1)
+        call = self.calls[0]
+        self.assertEqual(call["url"], "http://127.0.0.1:8765/api/agents/register")
+        self.assertEqual(call["method"], "POST")
+        self.assertEqual(call["headers"]["Authorization"], "Bearer tok")
+        self.assertEqual(call["body"]["id"], "agent-1")
+        self.assertEqual(call["body"]["backend_type"], "nftables")
+        self.assertEqual(call["body"]["capabilities"], ["dhcp_reservations", "routing_nat"])
+
+    def test_control_plane_push_status_posts_to_agent_status(self):
+        config = {"control_plane": {"url": "http://127.0.0.1:8765"}}
+        with patch.object(kira_gateway, "urlopen", side_effect=self.opener):
+            kira_gateway.control_plane_push_status(config, "agent-1", {"available": True})
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0]["url"], "http://127.0.0.1:8765/api/agents/agent-1/status")
+        self.assertEqual(self.calls[0]["body"], {"available": True})
+
+    def test_control_plane_unreachable_logs_warning(self):
+        config = {"control_plane": {"url": "http://127.0.0.1:8765"}}
+
+        def boom(request, timeout=None):
+            raise URLError("connection refused")
+
+        with patch.object(kira_gateway, "urlopen", side_effect=boom), \
+                self.assertLogs("kira.gateway.control_plane", level="WARNING") as logs:
+            kira_gateway.control_plane_register(config, "agent-1", "nftables", ["routing_nat"])
+        self.assertTrue(any("Control plane request failed" in message for message in logs.output))
+
+    def test_main_sync_registers_and_pushes_status(self):
+        config = self.base_config()
+        config["control_plane"] = {"url": "http://127.0.0.1:8765", "token": "tok"}
+        config["status_path"] = str(self.root / "status.json")
+        config_path = self.write_config(config)
+
+        with patch.object(kira_gateway, "urlopen", side_effect=self.opener), \
+                patch.object(kira_gateway, "load_or_create_agent_id", return_value="test-agent-id"), \
+                patch.object(kira_gateway, "sync_policy", return_value={"allow": [], "block": []}), \
+                patch.object(kira_gateway, "gateway_status", return_value={"backend": "nftables", "available": True, "active": True}):
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["kira-gateway.py", "sync", "--config", str(config_path)]):
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(kira_gateway.main(), 0)
+
+        urls = [call["url"] for call in self.calls]
+        self.assertIn("http://127.0.0.1:8765/api/agents/register", urls)
+        self.assertIn("http://127.0.0.1:8765/api/agents/test-agent-id/status", urls)
+        register_body = next(call["body"] for call in self.calls if "/register" in call["url"])
+        self.assertEqual(register_body["id"], "test-agent-id")
+        self.assertEqual(register_body["backend_type"], "nftables")
+        status_body = next(call["body"] for call in self.calls if "/status" in call["url"])
+        self.assertEqual(status_body, {"backend": "nftables", "available": True, "active": True})
+        self.assertEqual(self.calls[0]["headers"]["Authorization"], "Bearer tok")
+
+    def test_main_sync_without_control_plane_does_not_contact_it(self):
+        config = self.base_config()
+        config["status_path"] = str(self.root / "status.json")
+        config_path = self.write_config(config)
+
+        with patch.object(kira_gateway, "urlopen", side_effect=self.opener), \
+                patch.object(kira_gateway, "sync_policy", return_value={"allow": [], "block": []}):
+            output = io.StringIO()
+            with patch.object(sys, "argv", ["kira-gateway.py", "sync", "--config", str(config_path)]):
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(kira_gateway.main(), 0)
+        self.assertEqual(self.calls, [])
 
 
 if __name__ == "__main__":

@@ -7,4 +7,5 @@ import './adguard-export.css'
 import './devices.css'
 import './policies.css'
 import './monitoring.css'
+import './agents.css'
 createRoot(document.getElementById('root')!).render(<React.StrictMode><App /></React.StrictMode>)
