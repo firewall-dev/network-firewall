@@ -1,1 +1,37 @@
-.agent-page{max-width:1050px}.agent-count{display:grid;justify-items:center;gap:3px;padding:8px 15px;border:1px solid #26364a;border-radius:9px;background:#101927}.agent-count b{font:600 18px 'Space Grotesk';color:#8cf3e0}.agent-count span{font-size:8px;letter-spacing:1px;color:#8290a4}.agent-table-panel{margin:15px 0;padding:0;overflow:hidden}.agent-table-panel table{width:100%;border-collapse:collapse}.agent-table-panel th{text-align:left;font:600 10px 'Space Grotesk';letter-spacing:1px;color:#8290a4;padding:12px 14px;border-bottom:1px solid #202b3c;background:#0c121f}.agent-table-panel td{padding:11px 14px;border-bottom:1px solid #1b2635;color:#dce7ef;font-size:11px;vertical-align:middle}.agent-table-panel td.domain-cell{font:500 11px 'Space Grotesk';color:#8cf3e0}.agent-table-panel td .type-label{font-size:9px;color:#a6b1c2}.capabilities-cell{color:#c9d2df}.capabilities-cell .muted,.agent-empty p,.agent-notice p{color:#8290a4}.agent-empty{text-align:center;padding:40px 16px;border:1px solid #26364a;border-radius:9px;background:#101927;margin:15px 0}.agent-empty svg{color:#64748b}.agent-notice{border-color:#2e4e60;background:linear-gradient(95deg,#15344066,#171b25)}.agent-notice .notice-icon,.agent-notice b{color:#f2a15e}.agent-loading{padding:16px}.agent-conflict{background:linear-gradient(95deg,#4a2a1a66,#171b25);border-color:#5c3a26}.agent-conflict .notice-icon,.agent-conflict b{color:#f2a15e}@media(max-width:700px){.agent-table-panel{font-size:10px}.agent-table-panel td{padding:8px 10px}}
+.agent-page{max-width:1050px}
+.agent-count{display:grid;justify-items:center;gap:3px;padding:8px 15px;border:1px solid #26364a;border-radius:9px;background:#101927}
+.agent-count b{font:600 18px 'Space Grotesk';color:#8cf3e0}
+.agent-count span{font-size:8px;letter-spacing:1px;color:#8290a4}
+.agent-table-panel{margin:15px 0;padding:0;overflow:hidden}
+.agent-panel-head{padding:16px 18px;border-bottom:1px solid #202b3c}
+.agent-table-panel table{width:100%;border-collapse:collapse}
+.agent-table-panel th{text-align:left;font:600 10px 'Space Grotesk';letter-spacing:1px;color:#8290a4;padding:12px 14px;border-bottom:1px solid #202b3c;background:#0c121f}
+.agent-table-panel td{padding:11px 14px;border-bottom:1px solid #1b2635;color:#dce7ef;font-size:11px;vertical-align:middle}
+.agent-table-panel td.domain-cell{font:500 11px 'Space Grotesk';color:#8cf3e0}
+.agent-table-panel td .type-label{font-size:9px;color:#a6b1c2}
+.capabilities-cell{color:#c9d2df}
+.capabilities-cell .muted,.agent-empty p,.agent-notice p{color:#8290a4}
+.agent-empty{text-align:center;padding:40px 16px;border:1px solid #26364a;border-radius:9px;background:#101927;margin:15px 0}
+.agent-empty svg{color:#64748b}
+.agent-notice{border-color:#2e4e60;background:linear-gradient(95deg,#15344066,#171b25)}
+.agent-notice .notice-icon,.agent-notice b{color:#f2a15e}
+.agent-notice-body{flex:1;min-width:0}
+.agent-dismiss{background:none;border:0;color:#8290a4;cursor:pointer;padding:2px;margin-left:auto}
+.agent-dismiss:hover{color:#dce7ef}
+.agent-loading{padding:16px}
+.agent-conflict{background:linear-gradient(95deg,#4a2a1a66,#171b25);border-color:#5c3a26}
+.agent-conflict .notice-icon,.agent-conflict b{color:#f2a15e}
+.agent-id-cell{display:inline-flex;align-items:center;gap:8px}
+.agent-owner-name{color:#dce7ef;font-weight:500}
+.agent-row-stale{opacity:.58}
+.agent-row-stale td,.agent-row-stale td.domain-cell{color:#75849a}
+.badge.override-badge{color:#8cf3e0;background:#13302f;border:1px solid #2c8d8244}
+.badge.conflict-badge{color:#f2a15e;background:#4a2a1a;border:1px solid #5c3a26}
+.badge.stale-badge{color:#98a4b8;background:#1a2534;border:1px solid #2b394e}
+.owner-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.owner-select{height:30px;min-width:140px;padding:0 9px;border-radius:6px;border:1px solid #2b394e;background:#0a111d;color:#dfe7f0;font-size:10px;outline:none}
+.owner-select:focus{border-color:#3bafa0}
+.owner-select:disabled{opacity:.5;cursor:not-allowed}
+.owner-clear{height:30px;padding:0 9px;font-size:10px}
+.owner-clear:disabled{opacity:.45;cursor:not-allowed}
+@media(max-width:700px){.agent-table-panel{font-size:10px}.agent-table-panel td{padding:8px 10px}.owner-controls{flex-direction:column;align-items:stretch}.owner-select,.owner-clear{width:100%}}
