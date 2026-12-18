@@ -11,7 +11,7 @@ import sqlite3
 import base64
 import threading
 import time
-from datetime import datetime, time as wall_time
+from datetime import datetime, time as wall_time, timezone
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
 
@@ -30,6 +30,8 @@ ADGUARD_SYNC_LOCK = threading.Lock()
 AGENT_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 AGENT_CAPABILITY_LIMIT = 50
 AGENT_LAN_SCOPED_CAPABILITIES = ("routing_nat", "dhcp_reservations")
+DEFAULT_AGENT_STALE_SECONDS = 300
+DEFAULT_LAN_ID = "default"
 
 def gateway_runtime_status():
     unavailable = {"available": False, "active": False, "stale": False}
@@ -357,6 +359,14 @@ def connect():
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
     )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS capability_owners (
+        capability TEXT NOT NULL,
+        lan_id TEXT NOT NULL DEFAULT 'default',
+        agent_id TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(capability, lan_id)
+    )""")
     cols = {r[1] for r in db.execute("PRAGMA table_info(rules)")}
     if cols and "rule_type" not in cols:
         # Preserve rules created by the v0.1 dashboard during the schema upgrade.
@@ -578,7 +588,58 @@ def normalize_agent_register(payload):
 
 def parse_capability(capability):
     name, _, lan = str(capability).partition(":")
-    return name, lan.strip()
+    return name.strip(), lan.strip()
+
+
+def capability_key(name, lan_id=DEFAULT_LAN_ID):
+    lan_id = (lan_id or "").strip() or DEFAULT_LAN_ID
+    return f"{name}:{lan_id}" if lan_id != DEFAULT_LAN_ID else name
+
+
+def agent_stale_seconds():
+    raw = os.environ.get("KIRA_AGENT_STALE_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_AGENT_STALE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_AGENT_STALE_SECONDS
+    return value if value > 0 else DEFAULT_AGENT_STALE_SECONDS
+
+
+def is_agent_stale(last_seen, stale_seconds=None, now=None):
+    if stale_seconds is None:
+        stale_seconds = agent_stale_seconds()
+    if not isinstance(last_seen, str) or not last_seen.strip():
+        return True
+    try:
+        parsed = datetime.fromisoformat(last_seen.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    return (now - parsed).total_seconds() > stale_seconds
+
+
+def parse_capability_override_target(raw_capability, lan_id_param=None):
+    cap_name, path_lan = parse_capability(unquote(raw_capability))
+    if not cap_name or len(cap_name) > 128 or any(ch.isspace() for ch in cap_name):
+        raise ValueError("Capability name is required and must be 128 characters or fewer without whitespace")
+    body_lan = ""
+    if lan_id_param is not None:
+        if not isinstance(lan_id_param, str):
+            raise ValueError("lan_id must be a string")
+        body_lan = lan_id_param.strip()
+        if len(body_lan) > 128:
+            raise ValueError("lan_id must be 128 characters or fewer")
+    if path_lan and body_lan and path_lan != body_lan:
+        raise ValueError("Conflicting lan_id values in path and request")
+    lan_id = path_lan or body_lan or DEFAULT_LAN_ID
+    return cap_name, lan_id
 
 
 def require_agent_auth(handler):
@@ -594,30 +655,106 @@ def require_agent_auth(handler):
     return None
 
 
-def resolve_capability_owners():
+def _parse_agent_capabilities(raw):
+    try:
+        capabilities = json.loads(raw or "[]")
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(capabilities, list):
+        return []
+    return [cap for cap in capabilities if isinstance(cap, str) and cap.strip()]
+
+
+def resolve_capability_owners(stale_seconds=None, now=None):
+    if stale_seconds is None:
+        stale_seconds = agent_stale_seconds()
+    if now is None:
+        now = datetime.now(timezone.utc)
     with database() as db:
-        rows = [dict(row) for row in db.execute("SELECT id, capabilities FROM agents ORDER BY id")]
-    claims = {}
+        rows = [dict(row) for row in db.execute("SELECT id, capabilities, last_seen FROM agents ORDER BY id")]
+        override_rows = [dict(row) for row in db.execute("SELECT capability, lan_id, agent_id FROM capability_owners")]
+    overrides = {
+        (row["capability"], (row["lan_id"] or "").strip() or DEFAULT_LAN_ID): row["agent_id"]
+        for row in override_rows
+    }
+    all_claims = {}
+    active_claims = {}
+    stale_claims = {}
     for row in rows:
-        try:
-            capabilities = json.loads(row["capabilities"] or "[]")
-        except (ValueError, TypeError):
-            capabilities = []
-        if not isinstance(capabilities, list):
-            continue
-        for capability in capabilities:
+        agent_id = row["id"]
+        stale = is_agent_stale(row.get("last_seen"), stale_seconds=stale_seconds, now=now)
+        seen_pairs = set()
+        for capability in _parse_agent_capabilities(row["capabilities"]):
             name, lan = parse_capability(capability)
-            claims.setdefault((name, lan), []).append(row["id"])
+            lan_id = lan or DEFAULT_LAN_ID
+            pair = (name, lan_id)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            all_claims.setdefault(pair, []).append(agent_id)
+            if stale:
+                stale_claims.setdefault(pair, []).append(agent_id)
+            else:
+                active_claims.setdefault(pair, []).append(agent_id)
     result = {}
-    for (name, lan), agent_ids in claims.items():
-        capability = f"{name}:{lan}" if lan else name
-        conflict = name in AGENT_LAN_SCOPED_CAPABILITIES and lan is not None and len(agent_ids) > 1
-        result[capability] = {
-            "owner": agent_ids[0] if len(agent_ids) == 1 else None,
+    for pair, agent_ids in all_claims.items():
+        name, lan_id = pair
+        cap_key = capability_key(name, lan_id)
+        active = active_claims.get(pair, [])
+        stale = stale_claims.get(pair, [])
+        override_agent = overrides.get(pair)
+        if override_agent is not None:
+            owner = override_agent if override_agent in active else None
+            conflict = False
+        elif len(active) == 1:
+            owner = active[0]
+            conflict = False
+        elif len(active) > 1:
+            owner = None
+            conflict = True
+        else:
+            owner = None
+            conflict = False
+        result[cap_key] = {
+            "owner": owner,
             "agents": agent_ids,
+            "active_agents": active,
+            "stale_agents": stale,
             "conflict": conflict,
+            "override": override_agent,
         }
     return result
+
+
+def get_agent_assignment(agent_id, stale_seconds=None, now=None):
+    with database() as db:
+        row = db.execute("SELECT id, capabilities FROM agents WHERE id=?", (agent_id,)).fetchone()
+    if row is None:
+        return None
+    owners = resolve_capability_owners(stale_seconds=stale_seconds, now=now)
+    owned = []
+    released = []
+    conflicts = []
+    seen = set()
+    for capability in _parse_agent_capabilities(row["capabilities"]):
+        name, lan = parse_capability(capability)
+        cap_key = capability_key(name, lan or DEFAULT_LAN_ID)
+        if cap_key in seen:
+            continue
+        seen.add(cap_key)
+        entry = owners.get(cap_key)
+        if entry and entry["owner"] == agent_id:
+            owned.append(cap_key)
+        else:
+            released.append(cap_key)
+            if entry and entry["conflict"]:
+                conflicts.append(cap_key)
+    return {
+        "agent_id": agent_id,
+        "owned": sorted(owned),
+        "released": sorted(released),
+        "conflicts": sorted(conflicts),
+    }
 
 
 def public_rule(row):
@@ -742,6 +879,16 @@ class Handler(BaseHTTPRequestHandler):
             if auth_error:
                 return self.send_json(*auth_error)
             return self.send_json({"ownership": resolve_capability_owners()})
+        assignment_match = re.fullmatch(r"/api/agents/([A-Za-z0-9._-]+)/assignment", path)
+        if assignment_match:
+            auth_error = require_agent_auth(self)
+            if auth_error:
+                return self.send_json(*auth_error)
+            agent_id = assignment_match.group(1)
+            assignment = get_agent_assignment(agent_id)
+            if assignment is None:
+                return self.send_json({"error": "Agent not found"}, 404)
+            return self.send_json(assignment)
         if path == "/api/health":
             return self.send_json({"status": "ok", "gateway": gateway_runtime_status()})
         if path == "/exports/adguard-filter.txt":
@@ -918,6 +1065,47 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({"error": "Not found"}, 404)
 
     def do_PUT(self):
+        cap_match = re.fullmatch(r"/api/capabilities/(.+)/owner", urlparse(self.path).path)
+        if cap_match:
+            auth_error = require_agent_auth(self)
+            if auth_error:
+                return self.send_json(*auth_error)
+            try:
+                payload = self.body()
+                if not isinstance(payload, dict):
+                    raise ValueError("Request body must be a JSON object")
+                agent_id = payload.get("agent_id")
+                if not isinstance(agent_id, str) or not agent_id.strip() or len(agent_id.strip()) > 128 or not AGENT_ID_RE.fullmatch(agent_id.strip()):
+                    raise ValueError("agent_id is required and must be a valid agent id")
+                agent_id = agent_id.strip()
+                cap_name, lan_id = parse_capability_override_target(cap_match.group(1), payload.get("lan_id"))
+            except (ValueError, TypeError) as error:
+                return self.send_json({"error": str(error)}, 400)
+            cap_key = capability_key(cap_name, lan_id)
+            with database() as db:
+                row = db.execute("SELECT capabilities FROM agents WHERE id=?", (agent_id,)).fetchone()
+                if row is None:
+                    return self.send_json({"error": "Agent not found"}, 404)
+                declared = {
+                    (parse_capability(cap)[0], parse_capability(cap)[1] or DEFAULT_LAN_ID)
+                    for cap in _parse_agent_capabilities(row["capabilities"])
+                }
+                if (cap_name, lan_id) not in declared:
+                    return self.send_json({"error": f"Agent '{agent_id}' does not declare capability '{cap_key}'"}, 400)
+                db.execute(
+                    """INSERT INTO capability_owners(capability, lan_id, agent_id, created_at, updated_at)
+                       VALUES(?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)
+                       ON CONFLICT(capability, lan_id) DO UPDATE SET
+                         agent_id=excluded.agent_id,
+                         updated_at=CURRENT_TIMESTAMP""",
+                    (cap_name, lan_id, agent_id),
+                )
+            return self.send_json({
+                "capability": cap_name,
+                "lan_id": lan_id,
+                "agent_id": agent_id,
+                "override": True,
+            })
         profile_match = re.fullmatch(r"/api/profiles/(.+)", urlparse(self.path).path)
         if profile_match:
             try:
@@ -948,7 +1136,24 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": str(error)}, 400)
 
     def do_DELETE(self):
-        profile_match = re.fullmatch(r"/api/profiles/(.+)", urlparse(self.path).path)
+        parsed = urlparse(self.path)
+        cap_match = re.fullmatch(r"/api/capabilities/(.+)/owner", parsed.path)
+        if cap_match:
+            auth_error = require_agent_auth(self)
+            if auth_error:
+                return self.send_json(*auth_error)
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            raw_lan = query.get("lan_id", [None])[0]
+            try:
+                cap_name, lan_id = parse_capability_override_target(cap_match.group(1), raw_lan)
+            except (ValueError, TypeError) as error:
+                return self.send_json({"error": str(error)}, 400)
+            with database() as db:
+                cur = db.execute("DELETE FROM capability_owners WHERE capability=? AND lan_id=?", (cap_name, lan_id))
+            if not cur.rowcount:
+                return self.send_json({"deleted": False, "error": "Override not found"}, 404)
+            return self.send_json({"deleted": True, "capability": cap_name, "lan_id": lan_id})
+        profile_match = re.fullmatch(r"/api/profiles/(.+)", parsed.path)
         if profile_match:
             name = unquote(profile_match.group(1))
             if name.casefold() == "home":

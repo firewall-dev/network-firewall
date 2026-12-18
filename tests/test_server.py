@@ -219,6 +219,27 @@ class DatabaseMigrationTests(unittest.TestCase):
             row = db.execute("SELECT rule_type,target,action,note,schedule_enabled FROM rules").fetchone()
         self.assertEqual(tuple(row), ("domain", "example.com", "block", "legacy rule", 0))
 
+    def test_migrates_existing_agents_db_to_add_capability_owners(self):
+        db = sqlite3.connect(server.DB)
+        db.execute("""CREATE TABLE agents (
+            id TEXT PRIMARY KEY,
+            backend_type TEXT NOT NULL,
+            capabilities TEXT NOT NULL DEFAULT '[]',
+            last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            status_payload TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        db.execute("INSERT INTO agents(id, backend_type, capabilities) VALUES('gw-legacy', 'nftables', '[\"routing_nat\"]')")
+        db.commit()
+        db.close()
+
+        with server.database() as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(capability_owners)")}
+            agent_row = db.execute("SELECT id, backend_type FROM agents WHERE id='gw-legacy'").fetchone()
+        self.assertTrue({"capability", "lan_id", "agent_id"}.issubset(columns))
+        self.assertEqual(tuple(agent_row), ("gw-legacy", "nftables"))
+
 
 class DeviceApiTests(unittest.TestCase):
     def setUp(self):
@@ -443,6 +464,115 @@ class AgentApiTests(unittest.TestCase):
         other = owners["dhcp_reservations:10.0.0.0/8"]
         self.assertFalse(other["conflict"])
         self.assertEqual(other["owner"], "gw-c")
+
+    def test_conflict_means_nobody_owns_capability_in_assignment(self):
+        self.request("/api/agents/register", "POST", {
+            "id": "gw-a",
+            "backend_type": "opnsense",
+            "capabilities": ["routing_nat:192.168.1.0/24", "enforce_ip_rules"],
+        })
+        self.request("/api/agents/register", "POST", {
+            "id": "gw-b",
+            "backend_type": "nftables",
+            "capabilities": ["routing_nat:192.168.1.0/24", "dhcp_reservations:192.168.1.0/24"],
+        })
+        status_a, assign_a = self.request("/api/agents/gw-a/assignment")
+        status_b, assign_b = self.request("/api/agents/gw-b/assignment")
+        self.assertEqual(status_a, 200)
+        self.assertEqual(status_b, 200)
+        self.assertEqual(assign_a["owned"], ["enforce_ip_rules"])
+        self.assertEqual(assign_a["released"], ["routing_nat:192.168.1.0/24"])
+        self.assertEqual(assign_a["conflicts"], ["routing_nat:192.168.1.0/24"])
+        self.assertEqual(assign_b["owned"], ["dhcp_reservations:192.168.1.0/24"])
+        self.assertEqual(assign_b["released"], ["routing_nat:192.168.1.0/24"])
+        self.assertEqual(assign_b["conflicts"], ["routing_nat:192.168.1.0/24"])
+
+    def test_non_lan_scoped_duplicate_capability_conflicts_without_override(self):
+        self.request("/api/agents/register", "POST", {"id": "gw-a", "backend_type": "nftables", "capabilities": ["traffic_counters"]})
+        self.request("/api/agents/register", "POST", {"id": "gw-b", "backend_type": "nftables", "capabilities": ["traffic_counters"]})
+        owners = server.resolve_capability_owners()
+        self.assertTrue(owners["traffic_counters"]["conflict"])
+        self.assertIsNone(owners["traffic_counters"]["owner"])
+        _, assign_a = self.request("/api/agents/gw-a/assignment")
+        _, assign_b = self.request("/api/agents/gw-b/assignment")
+        self.assertEqual(assign_a["owned"], [])
+        self.assertEqual(assign_b["owned"], [])
+        self.assertEqual(assign_a["conflicts"], ["traffic_counters"])
+
+    def test_override_beats_conflict_and_delete_clears_it(self):
+        self.request("/api/agents/register", "POST", {"id": "gw-a", "backend_type": "opnsense", "capabilities": ["routing_nat:192.168.1.0/24"]})
+        self.request("/api/agents/register", "POST", {"id": "gw-b", "backend_type": "nftables", "capabilities": ["routing_nat:192.168.1.0/24"]})
+
+        status, body = self.request("/api/capabilities/routing_nat/owner", "PUT", {
+            "agent_id": "gw-b",
+            "lan_id": "192.168.1.0/24",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"capability": "routing_nat", "lan_id": "192.168.1.0/24", "agent_id": "gw-b", "override": True})
+
+        _, assign_a = self.request("/api/agents/gw-a/assignment")
+        _, assign_b = self.request("/api/agents/gw-b/assignment")
+        self.assertEqual(assign_b["owned"], ["routing_nat:192.168.1.0/24"])
+        self.assertEqual(assign_b["released"], [])
+        self.assertEqual(assign_b["conflicts"], [])
+        self.assertEqual(assign_a["owned"], [])
+        self.assertEqual(assign_a["released"], ["routing_nat:192.168.1.0/24"])
+        self.assertEqual(assign_a["conflicts"], [])
+
+        # Override via URL-encoded capability:lan_id switches owner to gw-a.
+        status, _ = self.request("/api/capabilities/routing_nat:192.168.1.0%2F24/owner", "PUT", {"agent_id": "gw-a"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request("/api/agents/gw-a/assignment")[1]["owned"], ["routing_nat:192.168.1.0/24"])
+        self.assertEqual(self.request("/api/agents/gw-b/assignment")[1]["owned"], [])
+
+        # Deleting the override restores conflict (nobody owns it).
+        del_status, del_body = self.request("/api/capabilities/routing_nat/owner?lan_id=192.168.1.0%2F24", "DELETE")
+        self.assertEqual(del_status, 200)
+        self.assertTrue(del_body["deleted"])
+        self.assertEqual(self.request("/api/capabilities/routing_nat/owner?lan_id=192.168.1.0%2F24", "DELETE")[0], 404)
+        self.assertEqual(self.request("/api/agents/gw-a/assignment")[1]["owned"], [])
+        self.assertEqual(self.request("/api/agents/gw-b/assignment")[1]["owned"], [])
+        self.assertEqual(self.request("/api/agents/gw-a/assignment")[1]["conflicts"], ["routing_nat:192.168.1.0/24"])
+
+    def test_override_rejects_non_declaring_or_unknown_agent_and_requires_auth(self):
+        self.request("/api/agents/register", "POST", {"id": "gw-a", "backend_type": "opnsense", "capabilities": ["routing_nat:192.168.1.0/24"]})
+        self.assertEqual(self.request("/api/capabilities/routing_nat/owner", "PUT", {"agent_id": "gw-a"}, token=None)[0], 401)
+        self.assertEqual(self.request("/api/capabilities/routing_nat/owner", "DELETE", token="wrong")[0], 401)
+        self.assertEqual(self.request("/api/agents/gw-a/assignment", token=None)[0], 401)
+        # Missing agent -> 404
+        self.assertEqual(self.request("/api/capabilities/routing_nat/owner", "PUT", {"agent_id": "missing"})[0], 404)
+        # Agent exists but does not declare default lan_id or dhcp_reservations -> 400
+        self.assertEqual(self.request("/api/capabilities/routing_nat/owner", "PUT", {"agent_id": "gw-a"})[0], 400)
+        self.assertEqual(self.request("/api/capabilities/dhcp_reservations/owner", "PUT", {
+            "agent_id": "gw-a",
+            "lan_id": "192.168.1.0/24",
+        })[0], 400)
+        self.assertEqual(self.request("/api/agents/missing/assignment")[0], 404)
+
+    def test_stale_agent_loses_ownership(self):
+        self.request("/api/agents/register", "POST", {"id": "gw-old", "backend_type": "nftables", "capabilities": ["routing_nat", "dhcp_reservations"]})
+        self.request("/api/agents/register", "POST", {"id": "gw-fresh", "backend_type": "nftables", "capabilities": ["routing_nat"]})
+        self.request("/api/capabilities/routing_nat/owner", "PUT", {"agent_id": "gw-old"})
+        with server.database() as db:
+            db.execute("UPDATE agents SET last_seen=datetime('now', '-120 seconds') WHERE id='gw-old'")
+
+        with patch.dict("os.environ", {"KIRA_AGENT_STALE_SECONDS": "60"}, clear=False):
+            # Override pointing to stale agent never assigns it to the stale agent.
+            owners = server.resolve_capability_owners()
+            self.assertIsNone(owners["routing_nat"]["owner"])
+            self.assertIsNone(owners["dhcp_reservations"]["owner"])
+            _, assign_old = self.request("/api/agents/gw-old/assignment")
+            self.assertEqual(assign_old["owned"], [])
+            self.assertEqual(assign_old["released"], ["dhcp_reservations", "routing_nat"])
+
+            # Removing override lets the fresh agent take routing_nat without conflict.
+            self.request("/api/capabilities/routing_nat/owner", "DELETE")
+            owners = server.resolve_capability_owners()
+            self.assertEqual(owners["routing_nat"]["owner"], "gw-fresh")
+            self.assertFalse(owners["routing_nat"]["conflict"])
+            _, assign_fresh = self.request("/api/agents/gw-fresh/assignment")
+            self.assertEqual(assign_fresh["owned"], ["routing_nat"])
+            self.assertIsNone(owners["dhcp_reservations"]["owner"])
 
 
 if __name__ == "__main__":

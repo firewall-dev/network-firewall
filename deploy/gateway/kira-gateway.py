@@ -13,7 +13,8 @@ import subprocess
 import sys
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
+from enum import Enum
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -60,7 +61,9 @@ OPNSENSE_STATE_FILE = Path("/var/lib/kira/opnsense-state.json")
 IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
 OPNSENSE_INTERFACE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
 AGENT_ID_FILE = Path("/var/lib/kira/agent-id")
+ASSIGNMENT_CACHE_FILE = Path("/var/lib/kira/assignment.json")
 CONTROL_PLANE_TIMEOUT = 10
+MAX_ASSIGNMENT_BYTES = 1_048_576
 
 
 def load_config(path):
@@ -114,7 +117,24 @@ def _load_control_plane(data):
         result["url"] = validate_api_url(url, "control_plane.url")
     if any(key in section for key in ("token", "token_env", "token_file")):
         result["token"] = resolve_secret(section, "token", env_default="KIRA_CONTROL_PLANE_TOKEN")
+    assignment_value = section.get("assignment_path", str(ASSIGNMENT_CACHE_FILE))
+    if not isinstance(assignment_value, str) or not Path(assignment_value).is_absolute():
+        raise ValueError("control_plane.assignment_path must be an absolute path")
+    result["assignment_path"] = Path(assignment_value)
     return result
+
+
+def _capability_name(capability):
+    if isinstance(capability, Enum):
+        return capability.value
+    return str(capability).strip()
+
+
+def _redact_token(message, token):
+    text = str(message)
+    if token:
+        text = text.replace(token, "[redacted]")
+    return text
 
 
 CONTROL_PLANE_LOGGER = logging.getLogger("kira.gateway.control_plane")
@@ -155,7 +175,96 @@ def _control_plane_request(control_plane, url, payload):
         with urlopen(request, timeout=CONTROL_PLANE_TIMEOUT) as response:
             response.read()
     except (HTTPError, URLError, TimeoutError, OSError) as error:
-        CONTROL_PLANE_LOGGER.warning("Control plane request failed: %s", error)
+        CONTROL_PLANE_LOGGER.warning("Control plane request failed: %s", _redact_token(error, token))
+
+
+def _control_plane_get_json(control_plane, url):
+    """GET a JSON object from the control plane without exposing credentials."""
+    headers = {"Accept": "application/json"}
+    token = control_plane.get("token")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = Request(url, headers=headers, method="GET")
+    try:
+        with urlopen(request, timeout=CONTROL_PLANE_TIMEOUT) as response:
+            raw = response.read(MAX_ASSIGNMENT_BYTES + 1)
+    except (HTTPError, URLError, TimeoutError, OSError) as error:
+        CONTROL_PLANE_LOGGER.warning("Control plane assignment fetch failed: %s", _redact_token(error, token))
+        return None
+    if len(raw) > MAX_ASSIGNMENT_BYTES:
+        CONTROL_PLANE_LOGGER.warning("Control plane assignment response too large")
+        return None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        CONTROL_PLANE_LOGGER.warning("Control plane assignment response was invalid JSON: %s", _redact_token(error, token))
+        return None
+
+
+def _normalize_assignment_payload(payload):
+    if not isinstance(payload, dict):
+        return None
+    raw_owned = payload.get("owned")
+    if not isinstance(raw_owned, list) or any(not isinstance(item, str) for item in raw_owned):
+        return None
+    raw_released = payload.get("released", [])
+    if not isinstance(raw_released, list) or any(not isinstance(item, str) for item in raw_released):
+        return None
+    raw_conflicts = payload.get("conflicts", [])
+    if not isinstance(raw_conflicts, list) or any(not isinstance(item, str) for item in raw_conflicts):
+        return None
+    owned = sorted({item.strip().partition(":")[0] for item in raw_owned if item.strip()} | {"enforce_ip_rules"})
+    released = sorted({item.strip().partition(":")[0] for item in raw_released if item.strip()} - {"enforce_ip_rules"})
+    conflicts = sorted({item.strip().partition(":")[0] for item in raw_conflicts if item.strip()})
+    return {"owned": owned, "released": released, "conflicts": conflicts}
+
+
+def assignment_cache_path_for(config):
+    control_plane = config.get("control_plane") or {}
+    return Path(control_plane.get("assignment_path", ASSIGNMENT_CACHE_FILE))
+
+
+def _load_assignment_cache(cache_path):
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    return _normalize_assignment_payload(payload)
+
+
+def fetch_agent_assignment(config, agent_id, cache_path=None):
+    """Fetch this agent's capability assignment, falling back to local cache or None.
+
+    Returns ``None`` when no control plane is configured, or when the control
+    plane is unreachable and no valid cached assignment exists (preserving
+    legacy behavior from config).
+    """
+    control_plane = config.get("control_plane")
+    if not control_plane or not control_plane.get("url"):
+        return None
+    cache_path = Path(cache_path) if cache_path is not None else assignment_cache_path_for(config)
+    url = control_plane["url"].rstrip("/") + f"/api/agents/{agent_id}/assignment"
+    payload = _control_plane_get_json(control_plane, url)
+    normalized = _normalize_assignment_payload(payload) if payload is not None else None
+    if normalized is not None:
+        cache_record = {
+            "agent_id": agent_id,
+            "owned": normalized["owned"],
+            "released": normalized["released"],
+            "conflicts": normalized["conflicts"],
+            "fetched_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            atomic_write(cache_path, json.dumps(cache_record, indent=2) + "\n", 0o644)
+        except OSError as error:
+            CONTROL_PLANE_LOGGER.warning("Could not write assignment cache %s: %s", cache_path, error)
+        return {**normalized, "source": "control_plane", "fetch_failed": False}
+    cached = _load_assignment_cache(cache_path)
+    if cached is not None:
+        CONTROL_PLANE_LOGGER.warning("Control plane unavailable; using cached assignment from %s", cache_path)
+        return {**cached, "source": "cache", "fetch_failed": True}
+    CONTROL_PLANE_LOGGER.warning("Control plane unavailable and no cached assignment at %s; falling back to config capabilities", cache_path)
+    return None
 
 
 def control_plane_register(config, agent_id, backend_type, capabilities):
@@ -167,7 +276,7 @@ def control_plane_register(config, agent_id, backend_type, capabilities):
     payload = {
         "id": agent_id,
         "backend_type": backend_type,
-        "capabilities": sorted({str(capability) for capability in capabilities}),
+        "capabilities": sorted({_capability_name(capability) for capability in capabilities}),
     }
     _control_plane_request(control_plane, url, payload)
 
@@ -201,11 +310,14 @@ def push_status_to_control_plane(config, agent_id):
     control_plane_push_status(config, agent_id, status)
 
 
-def _control_plane_enforce(config, agent_id, backend_name, capabilities, fn):
-    """Register with the control plane on start, run enforcement, then push status."""
+def _control_plane_enforce(config, agent_id, backend_name, capabilities, fn, *, with_assignment=False):
+    """Register with the control plane on start, optionally fetch assignment, run enforcement, then push status."""
+    assignment = None
     if agent_id is not None:
         control_plane_register(config, agent_id, backend_name, capabilities)
-    result = fn()
+        if with_assignment:
+            assignment = fetch_agent_assignment(config, agent_id)
+    result = fn(assignment) if with_assignment else fn()
     if agent_id is not None:
         push_status_to_control_plane(config, agent_id)
     return result
@@ -447,9 +559,18 @@ def apply_config(config, config_path=DEFAULT_CONFIG):
     _nftables_backend(config).apply_policy(rules, now, devices)
 
 
-def sync_policy(config):
+def sync_policy(config, assignment=None):
     rules, now, devices = _nftables_context(config)
-    return _nftables_backend(config).sync_policy(rules, now, devices)
+    backend = _nftables_backend(config)
+    if assignment is None:
+        return backend.sync_policy(rules, now, devices)
+    return backend.sync_policy(
+        rules,
+        now,
+        devices,
+        owned_capabilities=assignment["owned"],
+        fetch_failed=assignment.get("fetch_failed", False),
+    )
 
 
 def stop_gateway(config):
@@ -723,9 +844,9 @@ def main():
         if control_plane and control_plane.get("url"):
             agent_id = load_or_create_agent_id()
             if backend_name == "opnsense":
-                capabilities = [str(capability) for capability in OPNsenseBackend.capabilities()]
+                capabilities = [_capability_name(capability) for capability in OPNsenseBackend.capabilities()]
             else:
-                capabilities = [str(capability) for capability in NftablesBackend.capabilities()]
+                capabilities = [_capability_name(capability) for capability in NftablesBackend.capabilities()]
         if config.get("backend") == "opnsense":
             if options.action == "plan":
                 now = datetime.now()
@@ -738,7 +859,8 @@ def main():
             if options.action == "sync":
                 policies, _ = _control_plane_enforce(
                     config, agent_id, backend_name, capabilities,
-                    lambda: opnsense_apply(config, "sync"))
+                    lambda _assignment: opnsense_apply(config, "sync"),
+                    with_assignment=True)
                 print(f"Synced {len(policies['allow'])} active allow and {len(policies['block'])} active block IP networks to OPNsense.")
                 return 0
             if options.action == "stop":
@@ -767,9 +889,14 @@ def main():
             print(json.dumps(gateway_status(config), indent=2))
             return 0
         if options.action == "sync":
+            def _run_sync(assignment):
+                if assignment is None:
+                    return sync_policy(config)
+                return sync_policy(config, assignment=assignment)
+
             policies = _control_plane_enforce(
                 config, agent_id, backend_name, capabilities,
-                lambda: sync_policy(config))
+                _run_sync, with_assignment=True)
             print(f"Synced {len(policies['allow'])} active allow and {len(policies['block'])} active block IP networks.")
             return 0
         if options.action == "stop":
