@@ -1,0 +1,653 @@
+openapi: 3.1.0
+info:
+  title: KIRA Gateway Policy API
+  version: 1.0.0
+  summary: Contract between KIRA gateway agents and the Spring Boot policy service.
+  description: |
+    Defines the HTTP contract for `GET /api/gateway/policy`, which replaces direct
+    SQLite access for KIRA gateway agents (`nftables` and `opnsense` backends).
+
+    This document answers open question #1 in `docs/opnsense-backend.md`:
+
+    1. **Raw rules with schedules (not pre-evaluated networks).**
+       The Spring Boot API returns raw policy records including schedule fields
+       (`schedule_enabled`, `schedule_days`, `start_time`, `end_time`) and optional
+       device inventory entries. Each gateway agent evaluates schedules locally
+       using its host clock (including overnight windows) and collapses active
+       IPv4 `allow`/`block` networks itself. This keeps the API stateless across
+       timezones, avoids storing per-gateway clock configuration server-side, and
+       matches the existing `PolicySource` / `HttpPolicySource` implementation in
+       `deploy/gateway/policy.py`.
+
+    2. **Authentication via Keycloak OAuth 2.0 `client_credentials`.**
+       Gateway agents authenticate with a short-lived Bearer JWT obtained from
+       Keycloak (`POST /realms/{realm}/protocol/openid-connect/token`). Per
+       RFC 6749 §4.4.3, `client_credentials` grants do **not** return a
+       `refresh_token`; instead, the agent (or a host-level token-refresh helper)
+       requests a new access token before expiry and caches it on tmpfs with mode
+       `0600`. See the `keycloakAuth` security scheme and the token endpoint
+       operation below for full issuance, refresh, and rotation details.
+
+    3. **Current agent compatibility note.**
+       `HttpPolicySource` in `deploy/gateway/policy.py` currently sends a static
+       Bearer token read from `bearer_token`, `bearer_token_env`, or
+       `bearer_token_file` once per process invocation (`kira-gateway.py sync`
+       runs every minute as a fresh oneshot). Until native `client_credentials`
+       exchange is added to `policy.py`, deploy a small refresher timer (or
+       systemd `ExecStartPre`) that writes the current access token atomically
+       (`0600`) to `/run/kira/policy-token` and configure:
+       ```json
+       "policy_source": {
+         "type": "http",
+         "url": "https://api.kira.internal/api/gateway/policy",
+         "bearer_token_file": "/run/kira/policy-token",
+         "timeout": 15,
+         "retries": 2,
+         "retry_backoff": 0.25,
+         "verify_tls": true
+       }
+       ```
+
+    4. **Transport constraints enforced by `deploy/gateway/policy.py`.**
+       - HTTPS is required for non-loopback hosts; plain HTTP is permitted only
+         for `localhost`, `127.0.0.1`, or `::1`.
+       - `policy_source.url` must not contain userinfo, query parameters, or URL
+         fragments.
+       - Maximum accepted response body size is **8 MiB** (`8388608` bytes).
+       - Retries (`0..5`, default `2`) apply only to transient network errors and
+         HTTP `5xx` responses with exponential backoff capped at `2.0s`. Client
+         errors (`401`, `403`, `404`, `429`) are **not** retried blindly.
+       - Secrets (`client_secret`, access tokens) must never be committed to Git,
+         logged, or written into status or plan outputs.
+
+servers:
+  - url: https://api.kira.internal
+    description: Production Spring Boot policy API (TLS required)
+  - url: http://127.0.0.1:8080
+    description: Local loopback development instance
+
+tags:
+  - name: Policy
+    description: Policy snapshot retrieval consumed by KIRA gateway agents.
+  - name: Auth
+    description: Keycloak OAuth 2.0 token issuance and refresh for gateway agents.
+
+paths:
+  /api/gateway/policy:
+    get:
+      tags: [Policy]
+      operationId: getGatewayPolicy
+      summary: Fetch raw policy rules and devices for gateway enforcement
+      description: |
+        Returns the full current policy snapshot for the caller's authorized scope:
+        all raw rules (with schedule metadata intact) and optional household device
+        records.
+
+        **Evaluation rules for consumers:**
+        - Agents enforce only `rule_type: "ip"` entries with IPv4 targets;
+          `rule_type: "domain"` entries are ignored by firewall backends (they
+          belong to AdGuard Home).
+        - Active IPv4 networks are collapsed per action (`allow`, `block`).
+          When `allow` and `block` overlap, enforcement precedence is defined by
+          the backend (see `docs/opnsense-backend.md`).
+        - Devices with both a valid MAC address and an IPv4 address inside the
+          LAN subnet are used by the `nftables` backend for DHCP reservations and
+          per-device traffic counters; the `opnsense` backend ignores `devices`
+          until DHCP/counter integration is added.
+        - Response payloads should include a strong `ETag` header so future
+          agent versions can skip parsing unchanged snapshots via `If-None-Match`
+          (`304 Not Modified`).
+        - For backwards compatibility, `deploy/gateway/policy.py` also accepts a
+          bare JSON array of `PolicyRule` objects, but the Spring Boot API
+          **must** always return the `PolicySnapshot` object wrapper.
+      security:
+        - gatewayBearerJwt:
+            - kira:policy:read
+      parameters:
+        - name: If-None-Match
+          in: header
+          required: false
+          description: |
+            Optional ETag from a previous response for conditional polling.
+            If unchanged, the server may return `304 Not Modified`.
+            (Not yet sent by the current `HttpPolicySource` implementation.)
+          schema:
+            type: string
+            example: '"sha256:9f86d081884c7d659a2feaa0c55ad015"'
+      responses:
+        '200':
+          description: Current policy snapshot containing raw rules and optional devices.
+          headers:
+            ETag:
+              description: Opaque validator representing the snapshot revision.
+              schema:
+                type: string
+                example: '"sha256:9f86d081884c7d659a2feaa0c55ad015"'
+            Cache-Control:
+              description: Must prevent shared caches from serving stale or cross-tenant policy.
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicySnapshot'
+              examples:
+                typical:
+                  summary: Mixed IP/domain rules with overnight schedule and devices
+                  value:
+                    schema_version: 1
+                    generated_at: '2026-12-18T17:40:00Z'
+                    revision: '42'
+                    rules:
+                      - id: 1
+                        rule_type: ip
+                        target: 203.0.113.0/24
+                        action: block
+                        note: Block test lab subnet overnight
+                        schedule_enabled: true
+                        schedule_days: [mon, tue, wed, thu, fri]
+                        start_time: '22:00'
+                        end_time: '06:00'
+                        created_at: '2026-12-01T10:15:00Z'
+                      - id: 2
+                        rule_type: ip
+                        target: 198.51.100.10
+                        action: allow
+                        note: Always allow backup host
+                        schedule_enabled: false
+                        schedule_days: []
+                        start_time: ''
+                        end_time: ''
+                        created_at: '2026-12-02T09:00:00Z'
+                      - id: 3
+                        rule_type: domain
+                        target: example.com
+                        action: block
+                        note: Managed by AdGuard Home; ignored by nftables/OPNsense
+                        schedule_enabled: false
+                        schedule_days: []
+                        start_time: ''
+                        end_time: ''
+                        created_at: '2026-12-03T12:30:00Z'
+                    devices:
+                      - id: 7
+                        name: Living Room TV
+                        address: 192.168.50.120
+                        mac: aa:bb:cc:dd:ee:01
+                        profile: Kids
+                        device_type: tv
+                      - id: 8
+                        name: Work Laptop
+                        address: 192.168.50.145
+                        mac: aa:bb:cc:dd:ee:02
+                        profile: Home
+                        device_type: laptop
+        '304':
+          description: Snapshot unchanged since the supplied `If-None-Match` ETag.
+          headers:
+            ETag:
+              description: Current snapshot ETag.
+              schema:
+                type: string
+        '401':
+          description: |
+            Missing, malformed, or expired Bearer JWT, or signature/issuer/audience
+            validation failed. Token refresh helpers should request a new access
+            token from Keycloak and retry **once**.
+          headers:
+            WWW-Authenticate:
+              description: Bearer challenge per RFC 6750.
+              schema:
+                type: string
+                example: 'Bearer realm="kira", error="invalid_token", error_description="Token expired"'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: |
+            Valid JWT, but the client lacks the required `kira:policy:read` scope
+            or realm role. Do **not** retry automatically.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Rate limit exceeded for this client. Respect `Retry-After`.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
+                minimum: 1
+                example: 60
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Internal server error. Gateway agent may retry up to `policy_source.retries`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Policy store or identity provider temporarily unavailable. Retryable with backoff.
+          headers:
+            Retry-After:
+              description: Optional seconds to wait before retrying.
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /realms/{realm}/protocol/openid-connect/token:
+    servers:
+      - url: https://{keycloak_host}
+        description: Keycloak identity provider token endpoint (TLS required)
+        variables:
+          keycloak_host:
+            default: auth.kira.internal
+    post:
+      tags: [Auth]
+      operationId: issueGatewayAccessToken
+      summary: Issue or refresh a gateway service access token (Keycloak)
+      description: |
+        Standard OAuth 2.0 `client_credentials` token request executed against
+        Keycloak to obtain a short-lived Bearer JWT for `GET /api/gateway/policy`.
+
+        **Token provisioning & lifecycle:**
+        - Provision one confidential Keycloak client per gateway host (for example
+          `kira-gateway-home-01`) with **Service accounts roles** enabled and
+          only the `kira:policy:read` role/scope granted (no interactive login, no
+          password grant, no admin scopes).
+        - Store `client_secret` on the agent host in a root-owned `0600` file or
+          systemd `EnvironmentFile` (never inside `/etc/kira/gateway.json`).
+        - Recommended access token lifespan: **5–15 minutes** (`300–900` seconds).
+        - **How refresh works:** `client_credentials` does **not** issue a
+          `refresh_token` (RFC 6749 §4.4.3). Call this endpoint again with the
+          same client credentials to obtain a fresh access token:
+          1. Proactively when remaining lifetime is less than
+             `max(30s, expires_in * 0.2)`.
+          2. Reactively **once** if `GET /api/gateway/policy` returns `401`.
+          3. Write the new token atomically (`0600`) to `/run/kira/policy-token`
+             (tmpfs) so secret tokens are never persisted to disk across reboots.
+        - **Secret rotation:** rotate the client secret in Keycloak, update the
+          `0600` credential file on the agent host, and trigger a token refresh.
+          For zero-downtime automated rotation without shared secrets, use
+          `private_key_jwt` (`client_assertion_type` + `client_assertion`).
+      security: []
+      parameters:
+        - name: realm
+          in: path
+          required: true
+          description: Keycloak realm name hosting KIRA clients.
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{1,64}$'
+            example: kira
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/TokenRequest'
+            examples:
+              clientSecret:
+                summary: Confidential client using client_secret
+                value:
+                  grant_type: client_credentials
+                  client_id: kira-gateway-home-01
+                  client_secret: '<stored-in-0600-file>'
+                  scope: kira:policy:read
+      responses:
+        '200':
+          description: Newly issued short-lived access token.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+            Pragma:
+              schema:
+                type: string
+                example: no-cache
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '400':
+          description: Invalid grant type, missing parameter, or unsupported scope.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OAuthErrorResponse'
+        '401':
+          description: Unknown `client_id`, disabled service account, or invalid/rotated `client_secret`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OAuthErrorResponse'
+
+components:
+  securitySchemes:
+    gatewayBearerJwt:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Short-lived Keycloak-issued JWT passed in `Authorization: Bearer <token>`.
+
+        **Claims validated by Spring Boot (Resource Server):**
+        - Signature verified via Keycloak JWKS
+          (`https://{keycloak_host}/realms/{realm}/protocol/openid-connect/certs`)
+        - `iss`: exact expected Keycloak realm issuer URL
+        - `aud`: must include `kira-policy-api`
+        - `exp` / `nbf`: valid current timestamp (recommended clock skew <= 30s)
+        - Scope/role: `scope` contains `kira:policy:read` (or mapped Keycloak
+          realm/client role granting `SCOPE_kira:policy:read`)
+        - `azp` / `sub`: logged for audit trails (never log the raw token value)
+
+  schemas:
+    PolicySnapshot:
+      type: object
+      required:
+        - rules
+      additionalProperties: true
+      description: |
+        Top-level policy payload returned by `GET /api/gateway/policy`.
+        Unknown top-level metadata fields are ignored by `deploy/gateway/policy.py`
+        for forward compatibility.
+      properties:
+        schema_version:
+          type: integer
+          const: 1
+          description: Optional contract version for forward compatibility.
+        generated_at:
+          type: string
+          format: date-time
+          description: Optional UTC timestamp when the API generated this snapshot.
+          example: '2026-12-18T17:40:00Z'
+        revision:
+          type: string
+          description: Optional monotonic version or opaque revision identifier matching `ETag`.
+          example: '42'
+        rules:
+          type: array
+          description: All policy rules (both `ip` and `domain`). Must be present even when empty (`[]`).
+          items:
+            $ref: '#/components/schemas/PolicyRule'
+        devices:
+          type: array
+          description: |
+            Optional household device inventory. Defaults to `[]` if omitted.
+            Used by the `nftables` backend for DHCP reservations and traffic counters.
+          default: []
+          items:
+            $ref: '#/components/schemas/Device'
+
+    PolicyRule:
+      type: object
+      required:
+        - rule_type
+        - target
+        - action
+      description: |
+        Single firewall or DNS policy rule with optional local-time schedule.
+
+        **Schedule evaluation semantics (agent-side, local wall-clock time):**
+        - When `schedule_enabled` is `false`, the rule is always active.
+        - When `schedule_enabled` is `true`, `schedule_days`, `start_time`, and
+          `end_time` are required, and `start_time` must differ from `end_time`.
+        - Windows are **half-open**: `[start_time, end_time)`.
+        - **Same-day window** (`start_time < end_time`, e.g. `09:00`–`17:00`):
+          active when `today` is in `schedule_days` and `start_time <= now < end_time`.
+        - **Overnight window** (`start_time > end_time`, e.g. `22:00`–`06:00`):
+          active when (`now >= start_time` and `today` is in `schedule_days`) OR
+          (`now < end_time` and `yesterday` is in `schedule_days`).
+        - Wait-time / timezone note: evaluation uses the gateway agent's local
+          timezone (`datetime.now()` in `deploy/gateway/policy.py`). Open question
+          #6 in `docs/opnsense-backend.md` covers confirming whether to keep host
+          local time or include an explicit IANA timezone field later.
+      properties:
+        id:
+          type: integer
+          format: int64
+          readOnly: true
+          description: Optional stable rule identifier from the backend database.
+        rule_type:
+          type: string
+          enum: [ip, domain]
+          description: |
+            Rule target type. Gateway firewall backends (`nftables`, `opnsense`)
+            enforce only `ip` rules with IPv4 addresses or CIDRs; `domain` rules
+            are handled by AdGuard Home.
+        target:
+          type: string
+          minLength: 1
+          description: |
+            IPv4 address or CIDR block when `rule_type` is `ip` (e.g.
+            `198.51.100.10` or `203.0.113.0/24`; host bits are normalized by the
+            agent), or FQDN when `rule_type` is `domain` (e.g. `example.com`).
+            IPv6 targets are currently ignored by the IPv4-only gateway backends.
+          examples:
+            - 203.0.113.0/24
+            - 198.51.100.10
+            - example.com
+        action:
+          type: string
+          enum: [allow, block]
+          description: Whether matching traffic should be allowed or blocked.
+        note:
+          type: string
+          maxLength: 240
+          default: ''
+          description: Optional human-readable description.
+        schedule_enabled:
+          type: boolean
+          default: false
+          description: |
+            Whether the rule is gated by `schedule_days`, `start_time`, and
+            `end_time`. When `false`, the rule is always active.
+        schedule_days:
+          type: array
+          default: []
+          uniqueItems: true
+          description: |
+            Lowercase 3-letter weekday abbreviations on which the rule starts.
+            Must contain at least one unique valid day when `schedule_enabled`
+            is `true`. (While `deploy/gateway/policy.py` tolerates a
+            comma-separated string for legacy exports, Spring Boot must emit a
+            JSON array.)
+          items:
+            type: string
+            enum: [mon, tue, wed, thu, fri, sat, sun]
+          example: [mon, tue, wed, thu, fri]
+        start_time:
+          type: string
+          default: ''
+          pattern: '^(?:|(?:[01]\d|2[0-3]):[0-5]\d)$'
+          description: |
+            Local wall-clock start time in 24-hour `HH:MM` format (inclusive).
+            Required and must differ from `end_time` when `schedule_enabled` is
+            `true`; empty string `""` when disabled.
+          example: '22:00'
+        end_time:
+          type: string
+          default: ''
+          pattern: '^(?:|(?:[01]\d|2[0-3]):[0-5]\d)$'
+          description: |
+            Local wall-clock end time in 24-hour `HH:MM` format (exclusive).
+            Required and must differ from `start_time` when `schedule_enabled` is
+            `true`; empty string `""` when disabled. If earlier than `start_time`,
+            the window wraps overnight onto the following day.
+          example: '06:00'
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+          description: Optional UTC creation timestamp.
+      allOf:
+        - if:
+            properties:
+              schedule_enabled:
+                const: true
+            required:
+              - schedule_enabled
+          then:
+            required:
+              - schedule_days
+              - start_time
+              - end_time
+            properties:
+              schedule_days:
+                minItems: 1
+              start_time:
+                pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$'
+              end_time:
+                pattern: '^(?:[01]\d|2[0-3]):[0-5]\d$'
+
+    Device:
+      type: object
+      required:
+        - id
+        - name
+      description: |
+        Household device record matching `deploy/gateway/backends.py`.
+        For DHCP reservations on the `nftables` backend, both `address` (inside
+        the gateway's LAN subnet, excluding network/broadcast/gateway IPs) and
+        `mac` must be present and valid.
+      properties:
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Stable numeric device ID (used in nftables counter names `device_<id>_up`/`down`).
+        name:
+          type: string
+          minLength: 1
+          description: Human-readable device label.
+        address:
+          type: string
+          default: ''
+          pattern: '^(?:|(?:\d{1,3}\.){3}\d{1,3})$'
+          description: Assigned/reserved IPv4 address, or empty string if unassigned.
+          example: 192.168.50.120
+        mac:
+          type: string
+          default: ''
+          pattern: '^(?:|(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2})$'
+          description: Device MAC address (canonical lowercase colon-separated preferred), or empty string.
+          example: aa:bb:cc:dd:ee:01
+        profile:
+          type: string
+          default: Home
+          description: Optional household policy profile name.
+          example: Kids
+        device_type:
+          type: string
+          default: other
+          description: Optional device category label (e.g. `phone`, `laptop`, `tv`, `other`).
+
+    TokenRequest:
+      type: object
+      required:
+        - grant_type
+        - client_id
+      description: |
+        OAuth 2.0 `client_credentials` form body sent to Keycloak.
+        Supply either `client_secret` (confidential secret auth) or
+        `client_assertion_type` + `client_assertion` (`private_key_jwt`).
+      properties:
+        grant_type:
+          type: string
+          const: client_credentials
+        client_id:
+          type: string
+          example: kira-gateway-home-01
+        client_secret:
+          type: string
+          format: password
+          description: Confidential client secret read from a `0600` file or env var.
+        client_assertion_type:
+          type: string
+          const: urn:ietf:params:oauth:client-assertion-type:jwt-bearer
+          description: Used instead of `client_secret` for `private_key_jwt` authentication.
+        client_assertion:
+          type: string
+          description: Signed JWT client assertion for `private_key_jwt` authentication.
+        scope:
+          type: string
+          default: kira:policy:read
+          description: Space-delimited OAuth scopes requested.
+          example: kira:policy:read
+
+    TokenResponse:
+      type: object
+      required:
+        - access_token
+        - token_type
+        - expires_in
+      description: |
+        Keycloak token response for `client_credentials`. Note that no
+        `refresh_token` is issued; re-authenticate with `client_credentials`
+        before `expires_in` seconds elapse.
+      properties:
+        access_token:
+          type: string
+          description: Signed JWT Bearer token for `GET /api/gateway/policy`.
+        token_type:
+          type: string
+          const: Bearer
+        expires_in:
+          type: integer
+          minimum: 1
+          description: Access token lifetime in seconds (recommended 300–900s).
+          example: 300
+        scope:
+          type: string
+          example: kira:policy:read
+        not-before-policy:
+          type: integer
+          description: Optional Keycloak revocation epoch field.
+          example: 0
+
+    ErrorResponse:
+      type: object
+      required:
+        - status
+        - error
+      description: Standard JSON error envelope returned by the Spring Boot API.
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        status:
+          type: integer
+          example: 401
+        error:
+          type: string
+          example: Unauthorized
+        message:
+          type: string
+          example: Bearer token is expired or invalid
+        path:
+          type: string
+          example: /api/gateway/policy
+
+    OAuthErrorResponse:
+      type: object
+      required:
+        - error
+      description: Standard OAuth 2.0 error body returned by Keycloak (RFC 6749 §5.2).
+      properties:
+        error:
+          type: string
+          example: invalid_client
+        error_description:
+          type: string
+          example: Invalid client or Invalid client credentials

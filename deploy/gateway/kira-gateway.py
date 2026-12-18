@@ -47,7 +47,6 @@ from opnsense import (
 from policy import (
     active_policies_from_snapshot,
     build_policy_source,
-    resolve_secret,
     validate_api_url,
     validate_policy_source_spec,
 )
