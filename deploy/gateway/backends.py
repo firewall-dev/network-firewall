@@ -277,6 +277,21 @@ def _active_policies(rules, now):
     return active_policies_from_rules(rules, now)
 
 
+def _normalize_owned_capabilities(owned_capabilities):
+    if owned_capabilities is None:
+        return None
+    normalized = set()
+    for capability in owned_capabilities:
+        if isinstance(capability, Enum):
+            name = capability.value
+        else:
+            name = str(capability).strip().partition(":")[0]
+        if name:
+            normalized.add(name)
+    normalized.add(Capability.ENFORCE_IP_RULES.value)
+    return normalized
+
+
 class NftablesBackend(Backend):
     """Existing Linux nftables, NAT, and DHCP gateway behavior."""
 
@@ -298,7 +313,7 @@ class NftablesBackend(Backend):
             Capability.ROUTING_NAT,
         }
 
-    def _status_payload(self, rules, now, devices):
+    def _status_payload(self, rules, now, devices, *, include_devices=True):
         config = self.config
         if sys.platform != "linux":
             raise RuntimeError("Gateway status is available on Linux")
@@ -330,12 +345,15 @@ class NftablesBackend(Backend):
         counters = all_counter_values(nft)
         result["forwarded"] = counters.get("lan_to_wan", {"packets": 0, "bytes": 0})
         result["blocked"] = counters.get("blocked_traffic", {"packets": 0, "bytes": 0})
-        gateway_devices = gateway_devices_from_snapshot(devices, config["lan_network"], config["lan_address"])
-        result["devices"] = [{
-            **device,
-            "upload": counters.get(f"device_{device['id']}_up", {"packets": 0, "bytes": 0}),
-            "download": counters.get(f"device_{device['id']}_down", {"packets": 0, "bytes": 0}),
-        } for device in gateway_devices]
+        if include_devices:
+            gateway_devices = gateway_devices_from_snapshot(devices, config["lan_network"], config["lan_address"])
+            result["devices"] = [{
+                **device,
+                "upload": counters.get(f"device_{device['id']}_up", {"packets": 0, "bytes": 0}),
+                "download": counters.get(f"device_{device['id']}_down", {"packets": 0, "bytes": 0}),
+            } for device in gateway_devices]
+        else:
+            result["devices"] = []
         for family, name, key in (("inet", "kira", "filter_table"), ("ip", "kira_nat", "nat_table")):
             table = subprocess.run([nft, "list", "table", family, name], text=True, capture_output=True)
             result[key] = table.returncode == 0
@@ -347,9 +365,9 @@ class NftablesBackend(Backend):
         result["last_updated"] = datetime.now().astimezone().isoformat()
         return result
 
-    def write_status(self, rules, now=None, devices=()):
-        status = self.get_status(rules, now, devices)
-        if "traffic_database_path" in self.config and self.config.get("backend", "nftables") == "nftables":
+    def write_status(self, rules, now=None, devices=(), *, record_traffic_history=True):
+        status = self.get_status(rules, now, devices, include_devices=record_traffic_history)
+        if record_traffic_history and "traffic_database_path" in self.config and self.config.get("backend", "nftables") == "nftables":
             try:
                 from traffic_store import record_snapshot
                 record_snapshot(self.config["traffic_database_path"], status.get("session_id"), status["devices"])
@@ -405,33 +423,78 @@ class NftablesBackend(Backend):
         atomic_write(self.session_file, str(uuid.uuid4()) + "\n", 0o644)
         self.write_status(rules, now, devices)
 
-    def sync_policy(self, rules, now=None, devices=()):
+    def sync_policy(self, rules, now=None, devices=(), owned_capabilities=None, fetch_failed=False):
         config = self.config
         require_root_linux()
         nft = shutil.which("nft")
         if not nft:
             raise RuntimeError("Install nftables before syncing IP rules")
+        owned = _normalize_owned_capabilities(owned_capabilities)
+        owns_counters = owned is None or Capability.TRAFFIC_COUNTERS.value in owned
+        owns_dhcp = owned is None or Capability.DHCP_RESERVATIONS.value in owned
+        owns_routing = owned is None or Capability.ROUTING_NAT.value in owned
+
+        # enforce_ip_rules always runs regardless of assignment.
         policies = _active_policies(rules, now)
         script = render_policy_sync(policies)
         command([nft, "-c", "-f", "-"], script)
         command([nft, "-f", "-"], script)
-        gateway_devices = gateway_devices_from_snapshot(devices, config["lan_network"], config["lan_address"])
+
         try:
             previous_status = json.loads(self.status_file.read_text(encoding="utf-8"))
             previous_devices = previous_status.get("devices", []) if isinstance(previous_status, dict) else []
         except (OSError, ValueError, json.JSONDecodeError):
             previous_devices = []
-        device_script = render_device_sync(previous_devices, gateway_devices, config)
+
+        if owns_counters:
+            gateway_devices = gateway_devices_from_snapshot(devices, config["lan_network"], config["lan_address"])
+            device_script = render_device_sync(previous_devices, gateway_devices, config)
+        else:
+            device_script = render_device_sync(previous_devices, [], config) if previous_devices else ""
+            if device_script:
+                LOGGER.info("Released traffic_counters capability: clearing counters for %d device(s)", len(previous_devices))
+            else:
+                LOGGER.info("Skipping traffic_counters sync: capability not owned")
         if device_script:
             command([nft, "-c", "-f", "-"], device_script)
             command([nft, "-f", "-"], device_script)
-        reservations = device_reservations_from_snapshot(devices, config["lan_network"], config["lan_address"])
-        dhcp_config = render_dhcp(config, reservations)
-        if atomic_write(self.dnsmasq_config, dhcp_config, 0o640):
-            active = subprocess.run(["systemctl", "is-active", "--quiet", "kira-dhcp.service"], capture_output=True)
-            if active.returncode == 0:
-                command(["systemctl", "restart", "kira-dhcp.service"])
-        self.write_status(rules, now, devices)
+
+        if owns_dhcp:
+            reservations = device_reservations_from_snapshot(devices, config["lan_network"], config["lan_address"])
+            dhcp_config = render_dhcp(config, reservations)
+            if atomic_write(self.dnsmasq_config, dhcp_config, 0o640):
+                active = subprocess.run(["systemctl", "is-active", "--quiet", "kira-dhcp.service"], capture_output=True)
+                if active.returncode == 0:
+                    command(["systemctl", "restart", "kira-dhcp.service"])
+        elif self.dnsmasq_config.exists():
+            dhcp_config = render_dhcp(config, ())
+            if atomic_write(self.dnsmasq_config, dhcp_config, 0o640):
+                LOGGER.info("Released dhcp_reservations capability: removed managed reservations from %s", self.dnsmasq_config)
+                active = subprocess.run(["systemctl", "is-active", "--quiet", "kira-dhcp.service"], capture_output=True)
+                if active.returncode == 0:
+                    command(["systemctl", "restart", "kira-dhcp.service"])
+            else:
+                LOGGER.info("Skipping dhcp_reservations sync: capability not owned")
+        else:
+            LOGGER.info("Skipping dhcp_reservations sync: capability not owned")
+
+        if not owns_routing:
+            if fetch_failed:
+                LOGGER.warning("Skipping routing_nat release because control plane fetch failed")
+            else:
+                check = subprocess.run([nft, "list", "table", "ip", "kira_nat"], text=True, capture_output=True)
+                if check.returncode == 0:
+                    result = subprocess.run([nft, "delete", "table", "ip", "kira_nat"], text=True, capture_output=True)
+                    if result.returncode != 0 and "No such file or directory" not in result.stderr:
+                        raise RuntimeError(result.stderr.strip())
+                    sysctl = shutil.which("sysctl")
+                    if sysctl:
+                        command([sysctl, "-w", "net.ipv4.ip_forward=0"])
+                    LOGGER.warning("Released routing_nat capability: removed kira_nat table and disabled IPv4 forwarding")
+                else:
+                    LOGGER.info("Skipping routing_nat release: kira_nat table not present")
+
+        self.write_status(rules, now, devices, record_traffic_history=owns_counters)
         LOGGER.info(
             "nftables policy sync applied allow_networks=%d block_networks=%d device_rules_changed=%s",
             len(policies["allow"]), len(policies["block"]), bool(device_script),
@@ -456,8 +519,8 @@ class NftablesBackend(Backend):
         command([sysctl, "-w", "net.ipv4.ip_forward=0"])
         self.write_status(rules, now, devices)
 
-    def get_status(self, rules, now=None, devices=()):
-        return self._status_payload(rules, now, devices)
+    def get_status(self, rules, now=None, devices=(), *, include_devices=True):
+        return self._status_payload(rules, now, devices, include_devices=include_devices)
 
     def list_leases(self):
         path = self.lease_file

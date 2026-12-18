@@ -485,8 +485,10 @@ class FakeControlPlaneResponse:
         self.status = status
         self._payload = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
 
-    def read(self):
-        return self._payload
+    def read(self, size=-1):
+        if size is None or size < 0:
+            return self._payload
+        return self._payload[:size]
 
     def __enter__(self):
         return self
@@ -651,12 +653,195 @@ class ControlPlaneTests(unittest.TestCase):
         config_path = self.write_config(config)
 
         with patch.object(kira_gateway, "urlopen", side_effect=self.opener), \
-                patch.object(kira_gateway, "sync_policy", return_value={"allow": [], "block": []}):
+                patch.object(kira_gateway, "sync_policy", return_value={"allow": [], "block": []}) as sync_mock:
             output = io.StringIO()
             with patch.object(sys, "argv", ["kira-gateway.py", "sync", "--config", str(config_path)]):
                 with contextlib.redirect_stdout(output):
                     self.assertEqual(kira_gateway.main(), 0)
         self.assertEqual(self.calls, [])
+        self.assertEqual(sync_mock.call_args.kwargs, {})
+
+    def test_fetch_assignment_caches_and_redacts_token_from_logs(self):
+        cache_path = self.root / "assignment.json"
+        config = {
+            "control_plane": {
+                "url": "http://127.0.0.1:8765",
+                "token": "super-secret-token",
+                "assignment_path": str(cache_path),
+            }
+        }
+
+        def assignment_opener(request, timeout=None):
+            self.calls.append({
+                "url": request.get_full_url(),
+                "method": request.get_method(),
+                "headers": dict(request.header_items()),
+            })
+            return FakeControlPlaneResponse(200, {
+                "agent_id": "agent-1",
+                "owned": ["dhcp_reservations:192.168.50.0/24", "routing_nat"],
+                "released": ["traffic_counters"],
+                "conflicts": ["traffic_counters"],
+            })
+
+        with patch.object(kira_gateway, "urlopen", side_effect=assignment_opener):
+            assignment = kira_gateway.fetch_agent_assignment(config, "agent-1")
+
+        self.assertEqual(assignment["source"], "control_plane")
+        self.assertFalse(assignment["fetch_failed"])
+        # enforce_ip_rules is always forced into owned.
+        self.assertEqual(assignment["owned"], ["dhcp_reservations", "enforce_ip_rules", "routing_nat"])
+        self.assertEqual(assignment["released"], ["traffic_counters"])
+        self.assertEqual(assignment["conflicts"], ["traffic_counters"])
+        self.assertEqual(self.calls[0]["method"], "GET")
+        self.assertEqual(self.calls[0]["url"], "http://127.0.0.1:8765/api/agents/agent-1/assignment")
+        self.assertEqual(self.calls[0]["headers"]["Authorization"], "Bearer super-secret-token")
+
+        cached_text = cache_path.read_text(encoding="utf-8")
+        self.assertNotIn("super-secret-token", cached_text)
+        cached = json.loads(cached_text)
+        self.assertEqual(cached["owned"], ["dhcp_reservations", "enforce_ip_rules", "routing_nat"])
+
+        # Control plane down with echoed token in error -> uses cache and never logs token.
+        def failing_opener(request, timeout=None):
+            raise URLError("boom super-secret-token")
+
+        with patch.object(kira_gateway, "urlopen", side_effect=failing_opener), \
+                self.assertLogs("kira.gateway.control_plane", level="WARNING") as logs:
+            fallback = kira_gateway.fetch_agent_assignment(config, "agent-1")
+
+        self.assertEqual(fallback["source"], "cache")
+        self.assertTrue(fallback["fetch_failed"])
+        self.assertEqual(fallback["owned"], ["dhcp_reservations", "enforce_ip_rules", "routing_nat"])
+        combined_logs = "\n".join(logs.output)
+        self.assertNotIn("super-secret-token", combined_logs)
+        self.assertIn("[redacted]", combined_logs)
+
+    def test_fetch_assignment_without_cache_falls_back_to_none(self):
+        cache_path = self.root / "missing-assignment.json"
+        config = {
+            "control_plane": {
+                "url": "http://127.0.0.1:8765",
+                "assignment_path": str(cache_path),
+            }
+        }
+        with patch.object(kira_gateway, "urlopen", side_effect=URLError("down")), \
+                self.assertLogs("kira.gateway.control_plane", level="WARNING"):
+            assignment = kira_gateway.fetch_agent_assignment(config, "agent-1")
+        self.assertIsNone(assignment)
+        self.assertFalse(cache_path.exists())
+
+    def test_main_sync_registers_clean_capability_names_and_passes_assignment(self):
+        cache_path = self.root / "assignment.json"
+        config = self.base_config()
+        config["control_plane"] = {
+            "url": "http://127.0.0.1:8765",
+            "token": "tok",
+            "assignment_path": str(cache_path),
+        }
+        config["status_path"] = str(self.root / "status.json")
+        config_path = self.write_config(config)
+
+        def cp_opener(request, timeout=None):
+            self.calls.append({
+                "url": request.get_full_url(),
+                "method": request.get_method(),
+                "body": json.loads(request.data) if request.data else None,
+            })
+            if request.get_full_url().endswith("/assignment"):
+                return FakeControlPlaneResponse(200, {
+                    "owned": ["enforce_ip_rules", "routing_nat"],
+                    "released": ["dhcp_reservations", "traffic_counters"],
+                    "conflicts": [],
+                })
+            return FakeControlPlaneResponse(200, {"ok": True})
+
+        with patch.object(kira_gateway, "urlopen", side_effect=cp_opener), \
+                patch.object(kira_gateway, "load_or_create_agent_id", return_value="agent-xyz"), \
+                patch.object(kira_gateway, "sync_policy", return_value={"allow": [], "block": []}) as sync_mock, \
+                patch.object(kira_gateway, "gateway_status", return_value={"backend": "nftables", "available": True, "active": True}):
+            with patch.object(sys, "argv", ["kira-gateway.py", "sync", "--config", str(config_path)]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(kira_gateway.main(), 0)
+
+        register_body = next(c["body"] for c in self.calls if c["url"].endswith("/register"))
+        self.assertEqual(register_body["capabilities"], [
+            "dhcp_reservations",
+            "enforce_ip_rules",
+            "routing_nat",
+            "traffic_counters",
+        ])
+        self.assertEqual(sync_mock.call_args.kwargs["assignment"]["owned"], ["enforce_ip_rules", "routing_nat"])
+        self.assertTrue(cache_path.is_file())
+
+    def test_sync_releases_dhcp_counters_and_routing_safely(self):
+        config = load_example_config()
+        dnsmasq_conf = self.root / "dnsmasq.conf"
+        status_file = self.root / "status.json"
+        traffic_db = self.root / "traffic.sqlite3"
+        config["traffic_database_path"] = traffic_db
+        config["status_path"] = status_file
+        backend = NftablesBackend(config, dnsmasq_config=dnsmasq_conf, status_file=status_file)
+        # Seed previous state with a reservation and one tracked device counter.
+        devices = [{"id": 5, "name": "Laptop", "address": "192.168.50.100", "mac": "aa:bb:cc:dd:ee:ff", "profile": "Home"}]
+        dnsmasq_conf.write_text(backends.render_dhcp(config, [("aa:bb:cc:dd:ee:ff", "192.168.50.100")]), encoding="utf-8")
+        status_file.write_text(json.dumps({"devices": devices}), encoding="utf-8")
+        rules = [{"rule_type": "ip", "target": "203.0.113.0/24", "action": "block", "schedule_enabled": False}]
+
+        cmd_calls = []
+        run_calls = []
+
+        def fake_command(args, input_text=None):
+            cmd_calls.append((args, input_text))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        def fake_run(args, **kwargs):
+            run_calls.append(args)
+            if args[:3] == ["nft", "list", "table"] and args[3:] == ["ip", "kira_nat"]:
+                return subprocess.CompletedProcess(args, 0, "table ip kira_nat {}", "")
+            if args[:3] == ["systemctl", "is-active", "--quiet"]:
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        # Case A: fetch_failed=True -> MUST NOT tear down routing_nat even if not in owned.
+        with patch.object(backends.sys, "platform", "linux"), \
+                patch.object(backends.os, "geteuid", return_value=0), \
+                patch.object(backends.shutil, "which", side_effect=lambda name: name), \
+                patch.object(backends, "command", side_effect=fake_command), \
+                patch.object(backends.subprocess, "run", side_effect=fake_run), \
+                patch.object(backend, "write_status") as write_status_mock, \
+                self.assertLogs("kira.gateway.nftables", level="INFO") as logs_a:
+            # Omit enforce_ip_rules explicitly to prove it always runs.
+            backend.sync_policy(rules, datetime(2026, 1, 5, 10, 0), devices, owned_capabilities=[], fetch_failed=True)
+
+        self.assertTrue(any("203.0.113.0/24" in (text or "") for args, text in cmd_calls if args == ["nft", "-f", "-"]))
+        self.assertFalse(any(args[:3] == ["nft", "delete", "table"] for args in run_calls))
+        self.assertFalse(any(args[:2] == ["sysctl", "-w"] for args, _text in cmd_calls))
+        # DHCP reservations stripped and traffic counters flushed.
+        self.assertNotIn("dhcp-host=", dnsmasq_conf.read_text(encoding="utf-8"))
+        self.assertTrue(any("flush chain inet kira device_counters" in (text or "") for args, text in cmd_calls if args == ["nft", "-f", "-"]))
+        self.assertTrue(any("delete counter inet kira device_5_up" in (text or "") for args, text in cmd_calls if args == ["nft", "-f", "-"]))
+        self.assertEqual(write_status_mock.call_args.kwargs["record_traffic_history"], False)
+        self.assertTrue(any("Skipping routing_nat release because control plane fetch failed" in m for m in logs_a.output))
+        self.assertTrue(any("Released dhcp_reservations capability" in m for m in logs_a.output))
+        self.assertTrue(any("Released traffic_counters capability" in m for m in logs_a.output))
+
+        # Case B: explicit assignment (fetch_failed=False) without routing_nat -> releases kira_nat and disables forwarding.
+        cmd_calls.clear()
+        run_calls.clear()
+        with patch.object(backends.sys, "platform", "linux"), \
+                patch.object(backends.os, "geteuid", return_value=0), \
+                patch.object(backends.shutil, "which", side_effect=lambda name: name), \
+                patch.object(backends, "command", side_effect=fake_command), \
+                patch.object(backends.subprocess, "run", side_effect=fake_run), \
+                patch.object(backend, "write_status"), \
+                self.assertLogs("kira.gateway.nftables", level="INFO") as logs_b:
+            backend.sync_policy(rules, datetime(2026, 1, 5, 10, 0), devices, owned_capabilities=["enforce_ip_rules"], fetch_failed=False)
+
+        self.assertTrue(any(args == ["nft", "delete", "table", "ip", "kira_nat"] for args in run_calls))
+        self.assertTrue(any(args == ["sysctl", "-w", "net.ipv4.ip_forward=0"] for args, _text in cmd_calls))
+        self.assertFalse(any(args == ["nft", "delete", "table", "inet", "kira"] for args in run_calls))
+        self.assertTrue(any("Released routing_nat capability" in m for m in logs_b.output))
 
 
 if __name__ == "__main__":
